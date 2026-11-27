@@ -1,0 +1,23 @@
+[package]
+name = "openradar"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Offline-first, evidence-led internet asset and vulnerability intelligence workspace"
+license = "MIT"
+repository = "https://github.com/gsghdnz59y-cloud/OPENRADAR"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ipnet = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "openradar"
+path = "src/main.rs"
