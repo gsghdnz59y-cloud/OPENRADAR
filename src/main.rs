@@ -52,12 +52,16 @@ enum Command {
     },
     /// Import a downloaded NVD JSON feed from a local file (offline).
     ImportNvd { file: PathBuf },
+    /// Import a downloaded CISA KEV JSON snapshot from a local file (offline).
+    ImportKev { file: PathBuf },
     /// Search locally imported CVE records by identifier or summary text.
     CveSearch {
         query: String,
         #[arg(long)]
         severity: Option<String>,
     },
+    /// Search the active, locally imported CISA Known Exploited Vulnerabilities catalog.
+    KevSearch { query: String },
     /// Create a consistent SQLite snapshot; output must not already exist.
     Backup { output: PathBuf },
 }
@@ -216,6 +220,11 @@ fn main() -> Result<()> {
             let result = vulnerability::import_nvd_file(&mut connection, &file)?;
             json(&result)?;
         }
+        Command::ImportKev { file } => {
+            let mut connection = connection;
+            let result = vulnerability::import_kev_file(&mut connection, &file)?;
+            json(&result)?;
+        }
         Command::CveSearch { query, severity } => {
             let normalized = if query.to_ascii_uppercase().starts_with("CVE-") {
                 vulnerability::parse_cve_id(&query)?
@@ -228,6 +237,7 @@ fn main() -> Result<()> {
                 severity.as_deref(),
             )?)?;
         }
+        Command::KevSearch { query } => json(&database::search_kev(&connection, &query)?)?,
         Command::Backup { output } => {
             if output.exists() {
                 bail!(

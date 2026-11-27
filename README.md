@@ -2,23 +2,24 @@
 
 **Offline-first, evidence-led internet asset and vulnerability intelligence workspace.**
 
-> Status: early foundation (`0.1.0`). This release provides a tested local SQLite workspace, RIR allocation import/search, manual observation storage, NVD JSON import/search, and safe database backups. It does **not** perform internet scanning, vulnerability verification, or claim that an allocation is a live host.
+> Status: early foundation (`0.1.0`). This release provides a tested local SQLite workspace, RIR allocation import/search, manual observation storage, offline NVD and CISA KEV imports/search, and safe database backups. It does **not** perform internet scanning, vulnerability verification, or claim that an allocation is a live host.
 
 OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 and other Linux systems. The primary store is a local SQLite database. Data imports are initiated by the operator; application startup and local lookups do not contact external services.
 
 ## Implemented today
 
-- Rust CLI with `init`, `status`, `db-check`, `import-rir`, `ip`, `add-observation`, `import-nvd`, `cve-search`, and `backup` commands.
-- SQLite schema with separate RIR allocation, manually recorded observation, and vulnerability records; duplicate-safe imports, indexes, WAL mode, schema version, and integrity checks.
+- Rust CLI with `init`, `status`, `db-check`, `import-rir`, `ip`, `add-observation`, `import-nvd`, `import-kev`, `cve-search`, `kev-search`, and `backup` commands.
+- SQLite schema with separate RIR allocation, manually recorded observation, CVE, active KEV catalog, and per-entry KEV history records; duplicate-safe imports, indexes, WAL mode, schema version, and integrity checks.
 - IPv4/IPv6 range parsing for RIR delegated extended files, optional country filter (defaults to Iraq, `IQ`), and exact local IP-in-allocation lookups.
 - Offline NVD JSON imports (NVD 2.0 and legacy feed structure) and local CVE identifier/summary/severity searches.
+- Offline CISA KEV JSON snapshot import, envelope/count/CVE-ID validation, transactional activation, version/date metadata, per-entry catalog history, and local searches. No data is downloaded by OPENRADAR.
 - Backup command using SQLite `VACUUM INTO`; it refuses to overwrite an existing backup.
 - Optional tool presence/version checks. Detected tools are never launched to scan targets.
 - Arch-friendly installation and interactive, data-preserving removal scripts.
 
 ## Not implemented (do not assume otherwise)
 
-No active network collection/scanning, allowlist enforcement, fingerprinting, vulnerability checks or confirmed vulnerability findings; no NVD/EPSS/KEV/OSV network updater; no RIR downloader; no TUI dashboard or web dashboard; no Telegram, Dropbox, or WhatsApp integration; no CSV/HTML/Markdown reports; no geo/ASN reverse-DNS enrichment; no ARM64 device test has been performed. These capabilities are roadmap work, not release claims. No scan data or vulnerability results are fabricated.
+No active network collection/scanning, allowlist enforcement, fingerprinting, vulnerability checks or confirmed vulnerability findings; no automatic NVD/KEV updater, EPSS or OSV importer; no RIR downloader; no TUI dashboard or web dashboard; no Telegram, Dropbox, or WhatsApp integration; no CSV/HTML/Markdown reports; no geo/ASN reverse-DNS enrichment; no ARM64 device test has been performed. These capabilities are roadmap work, not release claims. No scan data or vulnerability results are fabricated.
 
 ## Install
 
@@ -92,6 +93,18 @@ openradar cve-search "remote code execution" --severity CRITICAL
 
 The imported CVE catalog is reference data. It does not establish that any asset is affected or vulnerable. NVD feed formats and availability may change; import errors are surfaced rather than silently treated as success.
 
+### Import and search CISA KEV offline
+
+Obtain CISA's official JSON snapshot through your approved process, then pass the local file to OPENRADAR:
+
+```sh
+openradar import-kev ./known_exploited_vulnerabilities.json
+openradar kev-search CVE-2021-44228
+openradar kev-search "Microsoft"
+```
+
+The importer validates the catalog envelope, declared entry count, required text fields, date formats, optional field types, unique CVE identifiers, and identifier syntax before changing the database. It activates the imported catalog in one SQLite transaction and retains per-entry version history. A failed parse or transaction leaves the previous active catalog intact. `kev-search` searches only the active imported snapshot. This is exploitation-status reference data—not proof that any local asset is affected. The tool does not download the feed or independently validate the publisher's full JSON Schema.
+
 ## Data locations
 
 - Database: `$XDG_DATA_HOME/openradar/openradar.db`, or `~/.local/share/openradar/openradar.db`.
@@ -113,7 +126,7 @@ The imported CVE catalog is reference data. It does not establish that any asset
 
 ## Data sources and terms
 
-This release contains no bundled third-party vulnerability/allocation dataset and makes no background requests. It imports local RIR delegated-extended files and NVD JSON feeds; it does not download them automatically. The other feeds researched for future work are inactive. See [`docs/SOURCES.md`](docs/SOURCES.md) for verified access, license, rate-limit, update, and integration notes for NVD, CVE List V5, CISA KEV, EPSS, OSV, GitHub Advisories, dbu.gs, CVEfeed, and RIR allocation data. The application does not redistribute source datasets in this repository.
+This release contains no bundled third-party vulnerability/allocation dataset and makes no background requests. RIR delegated-extended files, NVD JSON feeds, and CISA KEV snapshots are imported only from local files; OPENRADAR does not automatically download any source. Other sources researched for future work are not integrated. See [`docs/SOURCES.md`](docs/SOURCES.md) for verified access, license, rate-limit, update, and integration notes for NVD, CVE List V5, CISA KEV, EPSS, OSV, GitHub Advisories, dbu.gs, CVEfeed, and RIR allocation data. The application does not redistribute source datasets in this repository.
 
 ## Architecture
 

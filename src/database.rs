@@ -36,6 +36,20 @@ pub struct CveRecord {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct KevEntry {
+    pub cve_id: String,
+    pub vendor_project: String,
+    pub product: String,
+    pub vulnerability_name: String,
+    pub date_added: String,
+    pub short_description: String,
+    pub required_action: String,
+    pub due_date: Option<String>,
+    pub known_ransomware_campaign_use: Option<String>,
+    pub notes: Option<String>,
+}
+
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(parent) = path
         .parent()
@@ -74,7 +88,22 @@ fn migrate(connection: &Connection) -> Result<()> {
             kev INTEGER NOT NULL DEFAULT 0 CHECK(kev IN (0,1)), source TEXT NOT NULL,
             updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
          CREATE INDEX IF NOT EXISTS idx_vulnerabilities_severity ON vulnerabilities(severity, published);
-         INSERT OR IGNORE INTO schema_migrations(version) VALUES (1);"
+         CREATE TABLE IF NOT EXISTS kev_entries(
+            cve_id TEXT PRIMARY KEY, vendor_project TEXT NOT NULL, product TEXT NOT NULL,
+            vulnerability_name TEXT NOT NULL, date_added TEXT NOT NULL, short_description TEXT NOT NULL,
+            required_action TEXT NOT NULL, due_date TEXT, known_ransomware_campaign_use TEXT, notes TEXT,
+            catalog_version TEXT NOT NULL, date_released TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)));
+         CREATE INDEX IF NOT EXISTS idx_kev_active_date ON kev_entries(active,date_added);
+         CREATE INDEX IF NOT EXISTS idx_kev_product ON kev_entries(product,vendor_project);
+         CREATE TABLE IF NOT EXISTS kev_entry_history(
+            cve_id TEXT NOT NULL, catalog_version TEXT NOT NULL, vendor_project TEXT NOT NULL, product TEXT NOT NULL,
+            vulnerability_name TEXT NOT NULL, date_added TEXT NOT NULL, short_description TEXT NOT NULL,
+            required_action TEXT NOT NULL, due_date TEXT, known_ransomware_campaign_use TEXT, notes TEXT,
+            date_released TEXT NOT NULL, PRIMARY KEY(cve_id,catalog_version));
+         CREATE TABLE IF NOT EXISTS kev_catalog_imports(
+            catalog_version TEXT PRIMARY KEY, date_released TEXT NOT NULL, declared_count INTEGER NOT NULL,
+            imported_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+         INSERT OR IGNORE INTO schema_migrations(version) VALUES (1),(2),(3);"
     ).context("applying database schema")?;
     Ok(())
 }
@@ -151,10 +180,102 @@ pub fn observations_for_ip(connection: &Connection, ip: IpAddr) -> Result<Vec<Ob
 pub fn upsert_cve(connection: &Connection, record: &CveRecord) -> Result<()> {
     connection.execute(
         "INSERT INTO vulnerabilities(id,summary,published,severity,cvss,kev,source) VALUES(?1,?2,?3,?4,?5,?6,?7)
-         ON CONFLICT(id) DO UPDATE SET summary=excluded.summary,published=excluded.published,severity=excluded.severity,cvss=excluded.cvss,kev=excluded.kev,source=excluded.source,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+         ON CONFLICT(id) DO UPDATE SET
+            summary=CASE WHEN (excluded.source='NVD JSON feed' AND excluded.summary<>'') OR vulnerabilities.summary='' THEN excluded.summary ELSE vulnerabilities.summary END,
+            published=CASE WHEN excluded.source='NVD JSON feed' THEN COALESCE(excluded.published,vulnerabilities.published) ELSE COALESCE(vulnerabilities.published,excluded.published) END,
+            severity=COALESCE(excluded.severity,vulnerabilities.severity), cvss=COALESCE(excluded.cvss,vulnerabilities.cvss),
+            kev=MAX(vulnerabilities.kev,excluded.kev),
+            source=CASE WHEN instr(vulnerabilities.source,excluded.source)>0 THEN vulnerabilities.source ELSE vulnerabilities.source||'; '||excluded.source END,
+            updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
         params![record.id,record.summary,record.published,record.severity,record.cvss,record.kev,record.source],
     )?;
     Ok(())
+}
+
+pub fn import_kev_snapshot(
+    connection: &mut Connection,
+    entries: &[KevEntry],
+    catalog_version: &str,
+    date_released: &str,
+    declared_count: usize,
+) -> Result<()> {
+    let transaction = connection
+        .transaction()
+        .context("starting CISA KEV import transaction")?;
+    transaction.execute("UPDATE kev_entries SET active=0", [])?;
+    for entry in entries {
+        transaction.execute(
+            "INSERT INTO kev_entries(cve_id,vendor_project,product,vulnerability_name,date_added,short_description,required_action,due_date,known_ransomware_campaign_use,notes,catalog_version,date_released,active)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,1)
+             ON CONFLICT(cve_id) DO UPDATE SET vendor_project=excluded.vendor_project,product=excluded.product,
+             vulnerability_name=excluded.vulnerability_name,date_added=excluded.date_added,short_description=excluded.short_description,
+             required_action=excluded.required_action,due_date=excluded.due_date,known_ransomware_campaign_use=excluded.known_ransomware_campaign_use,
+             notes=excluded.notes,catalog_version=excluded.catalog_version,date_released=excluded.date_released,active=1",
+            params![entry.cve_id,entry.vendor_project,entry.product,entry.vulnerability_name,entry.date_added,entry.short_description,
+                entry.required_action,entry.due_date,entry.known_ransomware_campaign_use,entry.notes,catalog_version,date_released],
+        )?;
+        transaction.execute(
+            "INSERT INTO kev_entry_history(cve_id,catalog_version,vendor_project,product,vulnerability_name,date_added,short_description,required_action,due_date,known_ransomware_campaign_use,notes,date_released)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+             ON CONFLICT(cve_id,catalog_version) DO UPDATE SET vendor_project=excluded.vendor_project,product=excluded.product,
+             vulnerability_name=excluded.vulnerability_name,date_added=excluded.date_added,short_description=excluded.short_description,
+             required_action=excluded.required_action,due_date=excluded.due_date,known_ransomware_campaign_use=excluded.known_ransomware_campaign_use,
+             notes=excluded.notes,date_released=excluded.date_released",
+            params![entry.cve_id,catalog_version,entry.vendor_project,entry.product,entry.vulnerability_name,entry.date_added,entry.short_description,
+                entry.required_action,entry.due_date,entry.known_ransomware_campaign_use,entry.notes,date_released],
+        )?;
+        let summary = format!("{}: {}", entry.vulnerability_name, entry.short_description);
+        upsert_cve(
+            &transaction,
+            &CveRecord {
+                id: entry.cve_id.clone(),
+                summary,
+                published: None,
+                severity: None,
+                cvss: None,
+                kev: true,
+                source: "CISA KEV".to_string(),
+            },
+        )?;
+    }
+    transaction.execute(
+        "UPDATE vulnerabilities SET kev=CASE WHEN EXISTS(SELECT 1 FROM kev_entries WHERE kev_entries.cve_id=vulnerabilities.id AND active=1) THEN 1 ELSE 0 END",
+        [],
+    )?;
+    transaction.execute(
+        "INSERT INTO kev_catalog_imports(catalog_version,date_released,declared_count) VALUES(?1,?2,?3)
+         ON CONFLICT(catalog_version) DO UPDATE SET date_released=excluded.date_released,declared_count=excluded.declared_count,imported_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+        params![catalog_version,date_released,declared_count],
+    )?;
+    transaction
+        .commit()
+        .context("committing CISA KEV snapshot")?;
+    Ok(())
+}
+
+pub fn search_kev(connection: &Connection, query: &str) -> Result<Vec<KevEntry>> {
+    let pattern = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
+    let mut statement = connection.prepare(
+        "SELECT cve_id,vendor_project,product,vulnerability_name,date_added,short_description,required_action,due_date,known_ransomware_campaign_use,notes
+         FROM kev_entries WHERE active=1 AND (cve_id LIKE ?1 ESCAPE '\\' OR vendor_project LIKE ?1 ESCAPE '\\' OR product LIKE ?1 ESCAPE '\\' OR vulnerability_name LIKE ?1 ESCAPE '\\' OR short_description LIKE ?1 ESCAPE '\\')
+         ORDER BY date_added DESC,cve_id ASC LIMIT 200",
+    )?;
+    let rows = statement.query_map([pattern], |row| {
+        Ok(KevEntry {
+            cve_id: row.get(0)?,
+            vendor_project: row.get(1)?,
+            product: row.get(2)?,
+            vulnerability_name: row.get(3)?,
+            date_added: row.get(4)?,
+            short_description: row.get(5)?,
+            required_action: row.get(6)?,
+            due_date: row.get(7)?,
+            known_ransomware_campaign_use: row.get(8)?,
+            notes: row.get(9)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("searching active CISA KEV entries")
 }
 
 pub fn search_cves(
@@ -194,6 +315,7 @@ pub struct Counts {
     pub allocations: u64,
     pub observations: u64,
     pub vulnerabilities: u64,
+    pub active_kev_entries: u64,
 }
 
 pub fn counts(connection: &Connection) -> Result<Counts> {
@@ -203,6 +325,11 @@ pub fn counts(connection: &Connection) -> Result<Counts> {
             .query_row("SELECT count(*) FROM observations", [], |r| r.get(0))?,
         vulnerabilities: connection
             .query_row("SELECT count(*) FROM vulnerabilities", [], |r| r.get(0))?,
+        active_kev_entries: connection.query_row(
+            "SELECT count(*) FROM kev_entries WHERE active=1",
+            [],
+            |r| r.get(0),
+        )?,
     })
 }
 

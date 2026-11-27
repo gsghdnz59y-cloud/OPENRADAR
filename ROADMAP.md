@@ -7,6 +7,7 @@ This list describes possible future work, not current capabilities. Prioritize c
 - [x] SQLite schema for allocations, operator-supplied observations, and imported CVE reference data
 - [x] Offline RIR delegated file import and IP-range lookup
 - [x] Offline NVD JSON import and local CVE search
+- [x] Offline CISA KEV snapshot import, atomic activation, entry history, and active-catalog search
 - [x] Integrity check, backup, CLI status, install/uninstall, CI
 
 ## Next
@@ -14,7 +15,7 @@ This list describes possible future work, not current capabilities. Prioritize c
 - [ ] Test builds on native Arch Linux ARM64 and ordinary Arch Linux x86_64; publish actual test matrix
 - [ ] Add TUI navigation and truthful operation progress/cancellation
 - [ ] Add source adapters one at a time with documented terms, quotas, caching, and offline export/import
-- [ ] Add CISA KEV and EPSS imports with explicit provenance and timestamps
+- [ ] Add EPSS import with explicit provenance and timestamps; add KEV retrieval metadata/hash and full publisher-schema validation
 - [ ] Add evidence-aware asset search and historical observation comparison
 - [ ] Add non-destructive, opt-in observations restricted to an operator-configured exact allowlist
 - [ ] Add vulnerability correlation status model (confirmed/potential/unverified/not vulnerable/insufficient evidence), with no banner-only confirmation
