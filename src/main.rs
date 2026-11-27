@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
-use openradar::{allocation::parse_delegated_line, database, vulnerability};
+use clap::{Parser, Subcommand, ValueEnum};
+use openradar::{allocation::parse_delegated_line, database, sync, vulnerability};
 use rusqlite::Connection;
 use std::{
     fs::File,
@@ -10,7 +10,7 @@ use std::{
 };
 
 #[derive(Parser, Debug)]
-#[command(name="openradar", version, about="Offline-first internet asset and vulnerability intelligence workspace", long_about=None)]
+#[command(name="openradar", version, about="Online-first vulnerability intelligence and authorized asset-assessment workspace", long_about=None)]
 struct Cli {
     /// SQLite workspace file (defaults to $XDG_DATA_HOME/openradar/openradar.db).
     #[arg(long, global=true, default_value_os_t=default_db_path())]
@@ -27,7 +27,12 @@ enum Command {
     Status,
     /// Run SQLite's integrity check.
     DbCheck,
-    /// Import an official RIR delegated-statistics file from disk (offline).
+    /// Synchronize official vulnerability sources; with no subcommand, runs all enabled sources.
+    Sync {
+        #[command(subcommand)]
+        action: Option<SyncAction>,
+    },
+    /// Import an official RIR delegated-statistics file from disk (offline fallback).
     ImportRir {
         file: PathBuf,
         #[arg(long, default_value = "IQ")]
@@ -50,20 +55,78 @@ enum Command {
         )]
         authorized: bool,
     },
-    /// Import a downloaded NVD JSON feed from a local file (offline).
+    /// Import a downloaded NVD JSON feed from a local file (offline fallback).
     ImportNvd { file: PathBuf },
-    /// Import a downloaded CISA KEV JSON snapshot from a local file (offline).
+    /// Import a downloaded CISA KEV JSON snapshot from a local file (offline fallback).
     ImportKev { file: PathBuf },
-    /// Search locally imported CVE records by identifier or summary text.
+    /// Search locally synchronized CVE records by identifier or summary text.
     CveSearch {
         query: String,
         #[arg(long)]
         severity: Option<String>,
     },
-    /// Search the active, locally imported CISA Known Exploited Vulnerabilities catalog.
+    /// Search the active CISA Known Exploited Vulnerabilities catalog.
     KevSearch { query: String },
     /// Create a consistent SQLite snapshot; output must not already exist.
     Backup { output: PathBuf },
+}
+
+#[derive(Subcommand, Debug)]
+enum SyncAction {
+    /// Run a one-shot synchronization. NVD bootstrap can be bounded and resumed with --max-pages.
+    Run {
+        #[arg(long, value_enum, default_value = "all")]
+        source: SyncSource,
+        #[arg(long)]
+        max_pages: Option<u64>,
+    },
+    /// Show last success, errors, resume cursor, conditional-request metadata, and intervals.
+    Status,
+    /// Pause the background synchronization watcher.
+    Pause,
+    /// Resume the background synchronization watcher.
+    Resume,
+    /// Set a recurring synchronization interval in hours.
+    SetInterval {
+        #[arg(value_enum)]
+        source: ScheduledSource,
+        #[arg(value_parser = clap::value_parser!(u64).range(1..=168))]
+        hours: u64,
+    },
+    /// Run the foreground watcher; stop with Ctrl-C.
+    Watch,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SyncSource {
+    All,
+    Nvd,
+    CisaKev,
+}
+
+impl SyncSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Nvd => "nvd",
+            Self::CisaKev => "cisa-kev",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ScheduledSource {
+    Nvd,
+    CisaKev,
+}
+
+impl ScheduledSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Nvd => "nvd",
+            Self::CisaKev => "cisa-kev",
+        }
+    }
 }
 
 fn default_db_path() -> PathBuf {
@@ -163,16 +226,29 @@ struct ImportStats {
     errors: Vec<String>,
 }
 
+fn run_sync(connection: &mut Connection, source: SyncSource, max_pages: Option<u64>) -> Result<()> {
+    let summary = sync::run_selected(connection, source.as_str(), max_pages)?;
+    json(&summary)?;
+    if summary.failed_sources > 0 {
+        bail!(
+            "{} source(s) failed; inspect `openradar sync status` and retry later",
+            summary.failed_sources
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let connection = database::open(&cli.db)?;
+    let mut connection = database::open(&cli.db)?;
     match cli.command {
         Command::Init => println!("OPENRADAR workspace initialized at {}", cli.db.display()),
         Command::Status => {
             println!("Database: {}", cli.db.display());
             json(&database::counts(&connection)?)?;
+            json(&sync::status(&connection)?)?;
             show_tools();
-            println!("Network activity: none (this command is offline)");
+            println!("Network activity: none (status reads only local data)");
         }
         Command::DbCheck => {
             let result = database::integrity_check(&connection)?;
@@ -181,6 +257,31 @@ fn main() -> Result<()> {
                 bail!("database integrity check failed");
             }
         }
+        Command::Sync { action } => match action {
+            None => run_sync(&mut connection, SyncSource::All, None)?,
+            Some(SyncAction::Run { source, max_pages }) => {
+                run_sync(&mut connection, source, max_pages)?;
+            }
+            Some(SyncAction::Status) => json(&sync::status(&connection)?)?,
+            Some(SyncAction::Pause) => {
+                database::set_sync_paused(&connection, true)?;
+                println!(
+                    "Background synchronization paused. One-shot `sync run` remains available."
+                );
+            }
+            Some(SyncAction::Resume) => {
+                database::set_sync_paused(&connection, false)?;
+                println!("Background synchronization resumed.");
+            }
+            Some(SyncAction::SetInterval { source, hours }) => {
+                let seconds = hours
+                    .checked_mul(3_600)
+                    .context("interval hour count overflowed")?;
+                database::set_source_interval(&connection, source.as_str(), seconds)?;
+                println!("{} interval set to {hours} hour(s).", source.as_str());
+            }
+            Some(SyncAction::Watch) => sync::run_watch(&mut connection)?,
+        },
         Command::ImportRir { file, country } => import_rir(&connection, &file, &country)?,
         Command::Ip { address } => {
             let ip: IpAddr = address
@@ -216,12 +317,10 @@ fn main() -> Result<()> {
             println!("This command made no network requests.");
         }
         Command::ImportNvd { file } => {
-            let mut connection = connection;
             let result = vulnerability::import_nvd_file(&mut connection, &file)?;
             json(&result)?;
         }
         Command::ImportKev { file } => {
-            let mut connection = connection;
             let result = vulnerability::import_kev_file(&mut connection, &file)?;
             json(&result)?;
         }

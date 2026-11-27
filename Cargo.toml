@@ -3,14 +3,16 @@ name = "openradar"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-description = "Offline-first, evidence-led internet asset and vulnerability intelligence workspace"
+description = "Online-first, evidence-led internet asset and vulnerability intelligence workspace"
 license = "MIT"
 repository = "https://github.com/gsghdnz59y-cloud/OPENRADAR"
 
 [dependencies]
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
 ipnet = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

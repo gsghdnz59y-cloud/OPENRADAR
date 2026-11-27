@@ -1,8 +1,8 @@
 use crate::allocation::{numeric_ip, DelegatedRecord};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use std::{net::IpAddr, path::Path};
+use std::{net::IpAddr, path::Path, time::Duration};
 
 #[derive(Debug, Serialize)]
 pub struct AllocationMatch {
@@ -30,10 +30,39 @@ pub struct CveRecord {
     pub id: String,
     pub summary: String,
     pub published: Option<String>,
+    pub modified: Option<String>,
     pub severity: Option<String>,
     pub cvss: Option<f64>,
     pub kev: bool,
     pub source: String,
+    pub source_id: String,
+    pub source_url: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SourceSyncState {
+    pub source_id: String,
+    pub enabled: bool,
+    pub interval_seconds: u64,
+    pub phase: String,
+    pub cursor: u64,
+    pub total: Option<u64>,
+    pub items_synced: u64,
+    pub last_attempt_at: Option<String>,
+    pub last_success_at: Option<String>,
+    pub last_error: Option<String>,
+    pub etag: Option<String>,
+    pub http_last_modified: Option<String>,
+    pub last_request_at: Option<String>,
+    pub watermark: Option<String>,
+    pub window_start: Option<String>,
+    pub window_end: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct SyncResponseMetadata {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,15 +87,16 @@ pub fn open(path: &Path) -> Result<Connection> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating database directory {}", parent.display()))?;
     }
-    let connection =
+    let mut connection =
         Connection::open(path).with_context(|| format!("opening database {}", path.display()))?;
+    connection.busy_timeout(Duration::from_secs(5))?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
-    migrate(&connection)?;
+    migrate(&mut connection)?;
     Ok(connection)
 }
 
-fn migrate(connection: &Connection) -> Result<()> {
+fn migrate(connection: &mut Connection) -> Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
          CREATE TABLE IF NOT EXISTS allocations(
@@ -105,6 +135,58 @@ fn migrate(connection: &Connection) -> Result<()> {
             imported_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
          INSERT OR IGNORE INTO schema_migrations(version) VALUES (1),(2),(3);"
     ).context("applying database schema")?;
+    let version: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    if version < 4 {
+        let transaction = connection
+            .transaction()
+            .context("starting online-sync schema migration")?;
+        transaction.execute_batch(
+            "ALTER TABLE vulnerabilities ADD COLUMN modified TEXT;
+             CREATE TABLE vulnerability_sources(
+                cve_id TEXT NOT NULL REFERENCES vulnerabilities(id) ON DELETE CASCADE,
+                source_id TEXT NOT NULL,
+                source_url TEXT,
+                source_published TEXT,
+                source_modified TEXT,
+                fetched_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                PRIMARY KEY(cve_id,source_id));
+             CREATE INDEX idx_vulnerability_sources_source ON vulnerability_sources(source_id,fetched_at);
+             CREATE TABLE source_sync_state(
+                source_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+                interval_seconds INTEGER NOT NULL,
+                phase TEXT NOT NULL DEFAULT 'idle',
+                cursor INTEGER NOT NULL DEFAULT 0,
+                total INTEGER,
+                items_synced INTEGER NOT NULL DEFAULT 0,
+                last_attempt_at TEXT,
+                last_success_at TEXT,
+                last_error TEXT,
+                etag TEXT,
+                http_last_modified TEXT,
+                last_request_at TEXT,
+                watermark TEXT,
+                window_start TEXT,
+                window_end TEXT,
+                lease_owner TEXT,
+                lease_until INTEGER);
+             CREATE TABLE sync_control(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)));
+             INSERT INTO sync_control(singleton,paused) VALUES(1,0);
+             INSERT INTO source_sync_state(source_id,interval_seconds,phase) VALUES
+                ('nvd',7200,'bootstrap'),('cisa-kev',21600,'snapshot');
+             INSERT INTO schema_migrations(version) VALUES(4);",
+        )
+        .context("applying online-sync schema migration")?;
+        transaction
+            .commit()
+            .context("committing online-sync schema migration")?;
+    }
     Ok(())
 }
 
@@ -179,15 +261,26 @@ pub fn observations_for_ip(connection: &Connection, ip: IpAddr) -> Result<Vec<Ob
 
 pub fn upsert_cve(connection: &Connection, record: &CveRecord) -> Result<()> {
     connection.execute(
-        "INSERT INTO vulnerabilities(id,summary,published,severity,cvss,kev,source) VALUES(?1,?2,?3,?4,?5,?6,?7)
+        "INSERT INTO vulnerabilities(id,summary,published,severity,cvss,kev,source,modified) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
          ON CONFLICT(id) DO UPDATE SET
-            summary=CASE WHEN (excluded.source='NVD JSON feed' AND excluded.summary<>'') OR vulnerabilities.summary='' THEN excluded.summary ELSE vulnerabilities.summary END,
-            published=CASE WHEN excluded.source='NVD JSON feed' THEN COALESCE(excluded.published,vulnerabilities.published) ELSE COALESCE(vulnerabilities.published,excluded.published) END,
+            summary=CASE WHEN (instr(excluded.source,'NVD')>0 AND excluded.summary<>'') OR vulnerabilities.summary='' THEN excluded.summary ELSE vulnerabilities.summary END,
+            published=CASE WHEN instr(excluded.source,'NVD')>0 THEN COALESCE(excluded.published,vulnerabilities.published) ELSE COALESCE(vulnerabilities.published,excluded.published) END,
             severity=COALESCE(excluded.severity,vulnerabilities.severity), cvss=COALESCE(excluded.cvss,vulnerabilities.cvss),
             kev=MAX(vulnerabilities.kev,excluded.kev),
             source=CASE WHEN instr(vulnerabilities.source,excluded.source)>0 THEN vulnerabilities.source ELSE vulnerabilities.source||'; '||excluded.source END,
+            modified=CASE WHEN excluded.modified IS NULL THEN vulnerabilities.modified WHEN vulnerabilities.modified IS NULL OR excluded.modified>=vulnerabilities.modified THEN excluded.modified ELSE vulnerabilities.modified END,
             updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
-        params![record.id,record.summary,record.published,record.severity,record.cvss,record.kev,record.source],
+        params![record.id,record.summary,record.published,record.severity,record.cvss,record.kev,record.source,record.modified],
+    )?;
+    connection.execute(
+        "INSERT INTO vulnerability_sources(cve_id,source_id,source_url,source_published,source_modified)
+         VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(cve_id,source_id) DO UPDATE SET
+            source_url=COALESCE(excluded.source_url,vulnerability_sources.source_url),
+            source_published=COALESCE(excluded.source_published,vulnerability_sources.source_published),
+            source_modified=COALESCE(excluded.source_modified,vulnerability_sources.source_modified),
+            fetched_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+        params![record.id,record.source_id,record.source_url,record.published,record.modified],
     )?;
     Ok(())
 }
@@ -198,6 +291,24 @@ pub fn import_kev_snapshot(
     catalog_version: &str,
     date_released: &str,
     declared_count: usize,
+) -> Result<()> {
+    import_kev_snapshot_with_sync(
+        connection,
+        entries,
+        catalog_version,
+        date_released,
+        declared_count,
+        None,
+    )
+}
+
+pub fn import_kev_snapshot_with_sync(
+    connection: &mut Connection,
+    entries: &[KevEntry],
+    catalog_version: &str,
+    date_released: &str,
+    declared_count: usize,
+    sync_metadata: Option<&SyncResponseMetadata>,
 ) -> Result<()> {
     let transaction = connection
         .transaction()
@@ -231,10 +342,15 @@ pub fn import_kev_snapshot(
                 id: entry.cve_id.clone(),
                 summary,
                 published: None,
+                modified: None,
                 severity: None,
                 cvss: None,
                 kev: true,
                 source: "CISA KEV".to_string(),
+                source_id: "cisa-kev".to_string(),
+                source_url: Some(
+                    "https://www.cisa.gov/known-exploited-vulnerabilities-catalog".to_string(),
+                ),
             },
         )?;
     }
@@ -247,9 +363,38 @@ pub fn import_kev_snapshot(
          ON CONFLICT(catalog_version) DO UPDATE SET date_released=excluded.date_released,declared_count=excluded.declared_count,imported_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
         params![catalog_version,date_released,declared_count],
     )?;
+    if let Some(metadata) = sync_metadata {
+        transaction.execute(
+            "UPDATE source_sync_state SET last_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+             last_success_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),last_error=NULL,
+             etag=COALESCE(?1,etag),http_last_modified=COALESCE(?2,http_last_modified),
+             items_synced=?3,cursor=0,total=?3,phase='snapshot'
+             WHERE source_id='cisa-kev'",
+            params![metadata.etag, metadata.last_modified, declared_count as i64],
+        )?;
+    }
     transaction
         .commit()
         .context("committing CISA KEV snapshot")?;
+    Ok(())
+}
+
+pub fn record_source_not_modified(
+    connection: &Connection,
+    source_id: &str,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> Result<()> {
+    let changed = connection.execute(
+        "UPDATE source_sync_state SET last_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+         last_success_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),last_error=NULL,
+         etag=COALESCE(?1,etag),http_last_modified=COALESCE(?2,http_last_modified)
+         WHERE source_id=?3",
+        params![etag, last_modified, source_id],
+    )?;
+    if changed == 0 {
+        bail!("unknown synchronization source: {source_id}");
+    }
     Ok(())
 }
 
@@ -285,19 +430,25 @@ pub fn search_cves(
 ) -> Result<Vec<CveRecord>> {
     let pattern = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
     let mut statement = connection.prepare(
-        "SELECT id,summary,published,severity,cvss,kev,source FROM vulnerabilities
-         WHERE (id LIKE ?1 ESCAPE '\\' OR summary LIKE ?1 ESCAPE '\\') AND (?2 IS NULL OR upper(severity)=upper(?2))
-         ORDER BY published DESC,id ASC LIMIT 200"
+        "SELECT v.id,v.summary,v.published,v.modified,v.severity,v.cvss,v.kev,v.source,
+            COALESCE((SELECT source_id FROM vulnerability_sources WHERE cve_id=v.id ORDER BY fetched_at DESC LIMIT 1),'unknown'),
+            (SELECT source_url FROM vulnerability_sources WHERE cve_id=v.id ORDER BY fetched_at DESC LIMIT 1)
+         FROM vulnerabilities v
+         WHERE (v.id LIKE ?1 ESCAPE '\\' OR v.summary LIKE ?1 ESCAPE '\\') AND (?2 IS NULL OR upper(v.severity)=upper(?2))
+         ORDER BY v.published DESC,v.id ASC LIMIT 200"
     )?;
     let rows = statement.query_map(params![pattern, severity], |row| {
         Ok(CveRecord {
             id: row.get(0)?,
             summary: row.get(1)?,
             published: row.get(2)?,
-            severity: row.get(3)?,
-            cvss: row.get(4)?,
-            kev: row.get::<_, i64>(5)? != 0,
-            source: row.get(6)?,
+            modified: row.get(3)?,
+            severity: row.get(4)?,
+            cvss: row.get(5)?,
+            kev: row.get::<_, i64>(6)? != 0,
+            source: row.get(7)?,
+            source_id: row.get(8)?,
+            source_url: row.get(9)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -305,9 +456,100 @@ pub fn search_cves(
 }
 
 pub fn get_cve(connection: &Connection, id: &str) -> Result<Option<CveRecord>> {
-    connection.query_row("SELECT id,summary,published,severity,cvss,kev,source FROM vulnerabilities WHERE upper(id)=upper(?1)", [id], |row| Ok(CveRecord {
-        id: row.get(0)?, summary: row.get(1)?, published: row.get(2)?, severity: row.get(3)?, cvss: row.get(4)?, kev: row.get::<_, i64>(5)? != 0, source: row.get(6)?,
+    connection.query_row("SELECT v.id,v.summary,v.published,v.modified,v.severity,v.cvss,v.kev,v.source,
+        COALESCE((SELECT source_id FROM vulnerability_sources WHERE cve_id=v.id ORDER BY fetched_at DESC LIMIT 1),'unknown'),
+        (SELECT source_url FROM vulnerability_sources WHERE cve_id=v.id ORDER BY fetched_at DESC LIMIT 1)
+        FROM vulnerabilities v WHERE upper(v.id)=upper(?1)", [id], |row| Ok(CveRecord {
+        id: row.get(0)?, summary: row.get(1)?, published: row.get(2)?, modified: row.get(3)?, severity: row.get(4)?, cvss: row.get(5)?, kev: row.get::<_, i64>(6)? != 0, source: row.get(7)?, source_id: row.get(8)?, source_url: row.get(9)?,
     })).optional().context("looking up CVE")
+}
+
+pub fn source_sync_states(connection: &Connection) -> Result<Vec<SourceSyncState>> {
+    let mut statement = connection.prepare(
+        "SELECT source_id,enabled,interval_seconds,phase,cursor,total,items_synced,
+                last_attempt_at,last_success_at,last_error,etag,http_last_modified,
+                last_request_at,watermark,window_start,window_end
+         FROM source_sync_state ORDER BY source_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        let interval: i64 = row.get(2)?;
+        let cursor: i64 = row.get(4)?;
+        let total: Option<i64> = row.get(5)?;
+        let items: i64 = row.get(6)?;
+        Ok(SourceSyncState {
+            source_id: row.get(0)?,
+            enabled: row.get::<_, i64>(1)? != 0,
+            interval_seconds: interval.max(0) as u64,
+            phase: row.get(3)?,
+            cursor: cursor.max(0) as u64,
+            total: total.map(|value| value.max(0) as u64),
+            items_synced: items.max(0) as u64,
+            last_attempt_at: row.get(7)?,
+            last_success_at: row.get(8)?,
+            last_error: row.get(9)?,
+            etag: row.get(10)?,
+            http_last_modified: row.get(11)?,
+            last_request_at: row.get(12)?,
+            watermark: row.get(13)?,
+            window_start: row.get(14)?,
+            window_end: row.get(15)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("reading source synchronization status")
+}
+
+pub fn sync_is_paused(connection: &Connection) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT paused FROM sync_control WHERE singleton=1",
+            [],
+            |row| Ok(row.get::<_, i64>(0)? != 0),
+        )
+        .context("reading synchronization pause state")
+}
+
+pub fn set_sync_paused(connection: &Connection, paused: bool) -> Result<()> {
+    connection
+        .execute(
+            "UPDATE sync_control SET paused=?1 WHERE singleton=1",
+            [paused],
+        )
+        .context("updating synchronization pause state")?;
+    Ok(())
+}
+
+pub fn set_source_interval(
+    connection: &Connection,
+    source_id: &str,
+    interval_seconds: u64,
+) -> Result<()> {
+    if interval_seconds == 0 || interval_seconds > 604_800 {
+        bail!("source interval must be between 1 second and 7 days");
+    }
+    if source_id == "nvd" && interval_seconds < 7_200 {
+        bail!("NVD scheduled synchronization must be at least 2 hours apart");
+    }
+    let changed = connection.execute(
+        "UPDATE source_sync_state SET interval_seconds=?1 WHERE source_id=?2",
+        params![interval_seconds, source_id],
+    )?;
+    if changed == 0 {
+        bail!("unknown synchronization source: {source_id}");
+    }
+    Ok(())
+}
+
+pub fn record_sync_error(connection: &Connection, source_id: &str, error: &str) -> Result<()> {
+    let safe_error = error.chars().take(500).collect::<String>();
+    let changed = connection.execute(
+        "UPDATE source_sync_state SET last_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),last_error=?1 WHERE source_id=?2",
+        params![safe_error, source_id],
+    )?;
+    if changed == 0 {
+        bail!("unknown synchronization source: {source_id}");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -347,8 +589,8 @@ mod tests {
 
     #[test]
     fn stores_searches_allocations_and_deduplicates() {
-        let db = Connection::open_in_memory().unwrap();
-        migrate(&db).unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
         let item = parse_delegated_line(
             "apnic|IQ|ipv4|198.51.100.0|256|20250101|allocated",
             Some("IQ"),
@@ -372,8 +614,8 @@ mod tests {
 
     #[test]
     fn records_observations_and_searches_an_empty_cve_catalog() {
-        let db = Connection::open_in_memory().unwrap();
-        migrate(&db).unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
         add_observation(
             &db,
             "192.0.2.1".parse().unwrap(),
@@ -392,5 +634,41 @@ mod tests {
         assert!(search_cves(&db, "CVE", Some("CRITICAL"))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn online_sync_migration_preserves_existing_v3_vulnerability_data() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE schema_migrations(
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+             );
+             INSERT INTO schema_migrations(version) VALUES(1),(2),(3);
+             CREATE TABLE vulnerabilities(
+                id TEXT PRIMARY KEY,
+                summary TEXT NOT NULL DEFAULT '',
+                published TEXT,
+                severity TEXT,
+                cvss REAL,
+                kev INTEGER NOT NULL DEFAULT 0 CHECK(kev IN (0,1)),
+                source TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+             );
+             INSERT INTO vulnerabilities(id,summary,published,severity,cvss,kev,source)
+             VALUES('CVE-2020-1234','Preserved legacy fixture','2020-01-01','HIGH',8.1,0,'legacy test source');",
+        )
+        .unwrap();
+
+        migrate(&mut db).unwrap();
+
+        let record = get_cve(&db, "CVE-2020-1234").unwrap().unwrap();
+        assert_eq!(record.summary, "Preserved legacy fixture");
+        assert_eq!(record.severity.as_deref(), Some("HIGH"));
+        assert_eq!(record.source, "legacy test source");
+        assert_eq!(record.source_id, "unknown");
+        assert_eq!(counts(&db).unwrap().vulnerabilities, 1);
+        assert_eq!(source_sync_states(&db).unwrap().len(), 2);
+        assert_eq!(integrity_check(&db).unwrap(), "ok");
     }
 }

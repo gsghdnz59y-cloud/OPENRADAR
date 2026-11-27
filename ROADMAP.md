@@ -1,6 +1,6 @@
 # Roadmap
 
-This list describes possible future work, not current capabilities. Prioritize correctness, source terms, tests, and ARM64 memory use.
+This list separates implemented work from future capabilities. Prioritize correctness, source terms, tests, resumability, and ARM64 memory use.
 
 ## Foundation (current release)
 
@@ -9,16 +9,24 @@ This list describes possible future work, not current capabilities. Prioritize c
 - [x] Offline NVD JSON import and local CVE search
 - [x] Offline CISA KEV snapshot import, atomic activation, entry history, and active-catalog search
 - [x] Integrity check, backup, CLI status, install/uninstall, CI
+- [x] Additive schema v4 provenance and per-source synchronization state migration, preserving v3 data
+- [x] Online CISA KEV sync with bounded download, conditional requests, validation, atomic activation, and mock-server failure tests
+- [x] Online NVD CVE API bootstrap/page resume/delta sync with bounded responses, conservative pacing, retries, provenance, and transactional checkpoints
+- [x] Source status, error persistence, pause/resume, configurable intervals, and foreground watcher
+- [x] Local mock-server tests for conditional requests, rollback, retries, duplicate/update behavior, and failed-page cursor safety
 
 ## Next
 
 - [ ] Test builds on native Arch Linux ARM64 and ordinary Arch Linux x86_64; publish actual test matrix
-- [ ] Add TUI navigation and truthful operation progress/cancellation
-- [ ] Add source adapters one at a time with documented terms, quotas, caching, and offline export/import
-- [ ] Add EPSS import with explicit provenance and timestamps; add KEV retrieval metadata/hash and full publisher-schema validation
+- [ ] Add service-manager packaging or another durable schedule option; current watcher runs only while foreground process is alive
+- [ ] Add source adapters one at a time (CVE List V5, OSV, GitHub Advisories, EPSS, official advisories) only after rights, schema, and coverage review
+- [ ] Add EPSS and product/affected-version/exploit indicators with record-level provenance, plus filters for vendor, product, CVSS, KEV, and EPSS
+- [ ] Add RIR official-source allocation downloader with timestamps, hashes, source attribution, and conservative update policy
+- [ ] Add TUI/dashboard with truthful statistics, operation progress, and cancellation
 - [ ] Add evidence-aware asset search and historical observation comparison
-- [ ] Add non-destructive, opt-in observations restricted to an operator-configured exact allowlist
+- [ ] Add non-destructive, opt-in scanning restricted to explicitly authorized exact targets and conservative limits
 - [ ] Add vulnerability correlation status model (confirmed/potential/unverified/not vulnerable/insufficient evidence), with no banner-only confirmation
+- [ ] Add optional private-by-default GitHub integration with secret detection/review and never-public-without-explicit-confirmation safeguards
 - [ ] Add CSV/JSON/Markdown exports and synthetic clearly labeled examples
 - [ ] Consider optional local-only web UI/API after authentication, bind-address, and CSRF threat modeling
 - [ ] Evaluate optional notification adapters and their costs/terms; never commit credentials
