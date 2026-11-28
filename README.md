@@ -64,6 +64,7 @@ openradar status
 openradar sync run
 openradar cve-lookup CVE-2024-1234  # replace with the CVE identifier you need
 openradar epss-lookup CVE-2024-1234  # optional FIRST probability/percentile lookup
+openradar cve-intel CVE-2024-1234    # combined NVD, CISA KEV, and EPSS evidence
 openradar osv-lookup --ecosystem PyPI --package jinja2 --package-version 3.1.4
 openradar ip 192.0.2.10
 ```
@@ -137,7 +138,7 @@ openradar cve-search CVE --severity CRITICAL
 openradar cve-search "remote code execution" --severity HIGH
 ```
 
-The current NVD normalizer stores CVE ID, English description, publication/modification dates, and CVSS score/severity when supplied. It does not yet ingest CPE applicability, CWE, or affected-product/configuration data; product/vendor matching and multi-source exploit indicators are not implemented. A cached NVD record remains searchable while offline. A CVE record is reference data and does not establish that any asset is affected or vulnerable.
+The current NVD normalizer stores CVE ID, English description, publication/modification dates, and CVSS score/severity when supplied. It does not yet ingest CPE applicability, CWE, or affected-product/configuration data; asset-linked product/vendor matching and multi-source risk correlation are not implemented. A cached NVD record remains searchable while offline. A CVE record is reference data and does not establish that any asset is affected or vulnerable.
 
 ### FIRST EPSS exact-CVE lookup
 
@@ -148,6 +149,19 @@ openradar epss-lookup CVE-2024-1234
 ```
 
 OPENRADAR validates the exact returned CVE, 0–1 values, and score date; requests are serialized by the FIRST EPSS lease, spaced at least one second apart, and limited to three attempts and a 256 KiB response. A validated result is cached locally for 24 hours with the official source URL, score date, retrieval time, and FIRST attribution. The API is intended for individual/small-batch queries; this command does not bulk-sync EPSS and is excluded from the watcher. FIRST’s materials request attribution but do not establish a clear redistribution license, so this feature is local lookup/cache functionality, not permission to republish EPSS data. EPSS is a 30-day probability estimate, not severity, confirmed exploitation, or proof that an asset is affected.
+
+### Combined exact-CVE evidence
+
+To inspect independent NVD, CISA KEV, and FIRST EPSS evidence in one structured report:
+
+```sh
+openradar cve-intel CVE-2024-1234
+openradar cve-intel CVE-2024-1234 --offline
+```
+
+Online mode sends the exact CVE identifier to the official NVD and EPSS query endpoints and conditionally refreshes the official CISA KEV snapshot. It sends no asset identifier, target address, label, authorization reference, or assessment evidence. The EPSS adapter may reuse its fresh local 24-hour score cache. Provider errors are returned per-source where possible, so a failure from one provider does not hide the other source results. Offline mode makes no external requests; `not_cached` means only that the local workspace has no record.
+
+The CISA section distinguishes an entry present in the local catalog, absence from the last successfully refreshed snapshot, and an unknown state when no successful snapshot is recorded. It includes the last successful refresh time and refresh result. NVD CVSS/severity, FIRST EPSS probability/percentile, and CISA KEV membership remain distinct source facts; none proves that a particular asset contains the affected software or is vulnerable. This command is intelligence lookup, not assessment. OSV remains a separate package/version query and is not included in this CVE-ID report.
 
 ### Targeted OSV package/version query
 

@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use openradar::{allocation::parse_delegated_line, asset, database, osv, sync, vulnerability};
+use openradar::{
+    allocation::parse_delegated_line, asset, database, intelligence, osv, sync, vulnerability,
+};
 use rusqlite::Connection;
 use std::{
     fs::File,
@@ -81,6 +83,13 @@ enum Command {
     CveLookup { cve_id: String },
     /// Look up one CVE's FIRST EPSS probability and percentile; results are cached locally for 24 hours.
     EpssLookup { cve_id: String },
+    /// Combine NVD, CISA KEV, and FIRST EPSS evidence; this is not an asset vulnerability finding.
+    CveIntel {
+        cve_id: String,
+        /// Use only local records and make no external requests.
+        #[arg(long)]
+        offline: bool,
+    },
     /// Query OSV for advisories matching one ecosystem, package, and version; sends only those fields.
     OsvLookup {
         #[arg(long)]
@@ -524,6 +533,16 @@ fn main() -> Result<()> {
                 None => println!("FIRST EPSS has no score for {cve_id}."),
             }
         }
+        Command::CveIntel { cve_id, offline } => {
+            let cve_id = vulnerability::parse_cve_id(&cve_id)?;
+            if offline {
+                eprintln!("Offline mode: using local NVD/EPSS records and the last CISA KEV snapshot only; no external requests will be made.");
+            } else {
+                eprintln!("Querying NVD and FIRST EPSS by CVE ID and refreshing the official CISA KEV snapshot; no asset identifier or target information is sent.");
+            }
+            let report = intelligence::lookup_cve_intelligence(&mut connection, &cve_id, !offline)?;
+            json(&report)?;
+        }
         Command::OsvLookup {
             ecosystem,
             package,
@@ -630,6 +649,22 @@ mod tests {
             cli.command,
             Command::OsvLookup { ecosystem, package, package_version }
                 if ecosystem == "PyPI" && package == "jinja2" && package_version == "3.1.4"
+        ));
+    }
+
+    #[test]
+    fn supports_online_and_offline_cve_intelligence_commands() {
+        let online = Cli::try_parse_from(["openradar", "cve-intel", "CVE-2024-12345"]).unwrap();
+        assert!(matches!(
+            online.command,
+            Command::CveIntel { offline: false, .. }
+        ));
+
+        let offline =
+            Cli::try_parse_from(["openradar", "cve-intel", "CVE-2024-12345", "--offline"]).unwrap();
+        assert!(matches!(
+            offline.command,
+            Command::CveIntel { offline: true, .. }
         ));
     }
 }
