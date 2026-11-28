@@ -2,15 +2,18 @@
 
 **Online-first, evidence-led vulnerability intelligence and authorized asset-assessment workspace.**
 
-> Status: incremental backend foundation (`0.1.0`). This increment adds resumable online synchronization from the official NVD CVE API and CISA KEV JSON catalog, local caching/search, provenance, status and scheduling controls, while retaining file imports as a fallback. It does **not** complete the requested platform, perform internet scanning, verify vulnerabilities, or claim that an allocation is a live host.
+> Status: incremental backend foundation (`0.1.0`). This increment adds resumable online synchronization from the official NVD CVE API and CISA KEV JSON catalog, local caching/search, provenance, status and scheduling controls, and a local exact-target asset/authorization register. It does **not** complete the requested platform, perform active assessment, verify ownership or vulnerabilities, or claim that an allocation is a live host.
+
+See [`CHANGELOG.md`](CHANGELOG.md) for the unreleased incremental history.
 
 OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 and other Linux systems. Synchronized data is cached in a local SQLite database for search and outage resilience. Network access occurs only when a sync command or the explicitly started foreground watcher is used; startup, status, and local lookups do not contact external services.
 
 ## Implemented today
 
 - Rust CLI with `sync run`, `sync status`, `sync pause`, `sync resume`, `sync set-interval`, and `sync watch`, alongside local lookup/import and backup commands.
-- Additive SQLite v4 migration for per-source status, resumable NVD cursor/watermark, CISA conditional-request metadata, and record-level vulnerability provenance; existing workspaces are preserved.
+- Additive SQLite v5 migrations for per-source synchronization state and an exact-target asset inventory with expiring/revocable authorization assertions; existing workspace and v4 sync data are preserved.
 - IPv4/IPv6 range parsing for RIR delegated extended files, optional country filter (defaults to Iraq, `IQ`), and exact local IP-in-allocation lookups.
+- Local asset registration for the requested device categories, operator-recorded identification confidence, target canonicalization without DNS resolution, and eligibility preview limited to the exact registered IP/DNS target with a current, unrevoked, unexpired authorization assertion.
 - NVD 2.0/legacy local imports plus online NVD CVE API bootstrap, persisted page checkpoints, last-modified delta windows with overlap, safe upserts, source links, and conservative request pacing. `NVD_API_KEY` is optional; it is read only from the process environment.
 - Online CISA KEV snapshot retrieval with ETag/Last-Modified conditional requests, bounded response size, validation, atomic activation, version/date metadata, record provenance, and per-entry catalog history; local file import remains available as a fallback.
 - Bounded retries for transient network/server/rate-limit failures, honoring numeric and HTTP-date `Retry-After` values without shortening provider-specified delays; saved error status, configurable intervals, and a foreground schedule watcher with persisted pause/resume state.
@@ -20,7 +23,7 @@ OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 an
 
 ## Not implemented (do not assume otherwise)
 
-No active network collection/scanning, allowlist enforcement, fingerprinting, vulnerability checks or confirmed vulnerability findings; no EPSS, OSV, GitHub Advisory, CVE List V5, vendor/CERT sync; no RIR allocation downloader; no TUI or web dashboard; no scan history, GitHub synchronization, secret review workflow, notifications, or export reports; no native ARM64 device test has been performed. The watcher is foreground-only and must be started by the operator; OPENRADAR does not install a system service or run unattended after exit. These remain roadmap work, not release claims. No scan data or vulnerability results are fabricated.
+No active network collection/scanning, scanner allowlist runner, fingerprinting, vulnerability checks or confirmed vulnerability findings; no device model/OS fingerprint catalog, EPSS, OSV, GitHub Advisory, CVE List V5, vendor/CERT sync; no RIR allocation downloader; no TUI or web dashboard; no assessment execution/history, GitHub synchronization, secret review workflow, notifications, or export reports; no native ARM64 device test has been performed. The watcher is foreground-only and must be started by the operator; OPENRADAR does not install a system service or run unattended after exit. Asset grants and device-identification confidence are operator assertions, not independent proof. These remain roadmap work, not release claims. No scan data or vulnerability results are fabricated.
 
 ## Install
 
@@ -82,6 +85,32 @@ openradar ip 203.0.113.10
 ```
 
 This records the operator-supplied evidence only; it makes no network request and does not independently validate authorization or evidence.
+
+### Register an asset and preview authorization eligibility
+
+The inventory accepts one exact IPv4/IPv6 address or ASCII DNS name per asset. It does not accept CIDRs, wildcards, URLs, or ports, and it never resolves DNS. Registration alone does not authorize an assessment. A separate, expiring grant must be explicitly recorded; grants apply only to the exact registered target, can be revoked, and are surfaced by an eligibility preview only while their start/expiry window is active.
+
+```sh
+openradar assets register 192.0.2.10 \
+  --category server \
+  --confidence operator-confirmed \
+  --identification-basis "operator inventory record"
+
+expiry="$(date -u -d '+30 days' +%Y-%m-%dT%H:%M:%SZ)"
+openradar assets authorize 192.0.2.10 \
+  --basis owned \
+  --asserted-by "workspace operator" \
+  --reference "inventory record REF-123" \
+  --expires-at "$expiry"
+
+openradar assets list
+openradar assets eligible
+openradar assets show 192.0.2.10
+# Replace this placeholder with the numeric authorization ID printed by `assets show`.
+openradar assets revoke GRANT_ID_FROM_ASSETS_SHOW
+```
+
+The TEST-NET address above is documentation-only; the commands make no target requests. Choose a real, future RFC 3339 expiry when recording a grant. Store only a non-sensitive reference to the authorization record—not contracts, credentials, customer data, or evidence files. `operator-confirmed` and an active grant remain operator assertions; OPENRADAR does not independently verify device identity, ownership, or permission. `assets eligible` is a local preview only and does not start an assessment. Existing `observations.authorized` flags are legacy annotations and are never promoted to authorization grants.
 
 ### Online NVD synchronization and CVE search
 
@@ -157,9 +186,11 @@ The importer validates the catalog envelope, declared entry count, required text
 - No external templates or plugins are executed.
 - Imported feeds are parsed as data only.
 - Do not import personal, confidential, or unauthorized information.
-- The `authorized` observation flag is an operator assertion, not a permission system or proof.
+- The legacy `authorized` observation flag and the new asset grant are operator assertions, not independently verified permission proof. The asset register requires an exact target and grant expiry, but no scanning is implemented.
 - Protect the local database and backups with operating-system file permissions and encrypted storage where appropriate.
 - Never commit credentials, private data, real investigation exports, or local database files.
+
+See [`SECURITY.md`](SECURITY.md) for reporting guidance and current security limitations.
 
 ## Data sources and terms
 
@@ -172,6 +203,18 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the module and data model
 ## Contributing
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md). Bug reports should distinguish observed behavior from expected behavior and omit sensitive target details.
+
+## Support OPENRADAR
+
+If you find OPENRADAR useful, you can support its continued development. Bitcoin (BTC, mainnet):
+
+```text
+bc1qt5vs66dplvp80aqydkrhwhm4uw05ardacrsv2m
+```
+
+The supplied address passed Bitcoin mainnet Bech32 v0 format/checksum validation; this does not verify who controls its keys. The QR independently decodes to exactly this address (not a payment link, invoice, amount, or payment request). Verify the address in your wallet before sending. Donations are voluntary; this project does not claim to track or have received any donation.
+
+![QR code for the OPENRADAR Bitcoin donation address](docs/assets/bitcoin-donation-qr.png)
 
 ## License
 

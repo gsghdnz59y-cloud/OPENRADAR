@@ -9,11 +9,14 @@ This list separates implemented work from future capabilities. Prioritize correc
 - [x] Offline NVD JSON import and local CVE search
 - [x] Offline CISA KEV snapshot import, atomic activation, entry history, and active-catalog search
 - [x] Integrity check, backup, CLI status, install/uninstall, CI
-- [x] Additive schema v4 provenance and per-source synchronization state migration, preserving v3 data
+- [x] Additive schema v4 source provenance/synchronization and v5 asset/authorization migrations, preserving existing data
 - [x] Online CISA KEV sync with bounded download, conditional requests, validation, atomic activation, and mock-server failure tests
 - [x] Online NVD CVE API bootstrap/page resume/delta sync with bounded responses, conservative pacing, retries, provenance, and transactional checkpoints
 - [x] Source status, error persistence, pause/resume, configurable intervals, and foreground watcher
 - [x] Local mock-server tests for conditional requests, rollback, retries, duplicate/update behavior, and failed-page cursor safety
+- [x] Local exact-target asset registry for requested device categories, operator-recorded identification confidence, expiring/revocable authorization assertions, and fail-closed eligibility preview
+- [x] v4-to-v5 migration fixture preserving allocation, observation, CVE, and sync state without promoting legacy observation flags to authorization grants
+- [x] Add responsible-disclosure policy, incremental changelog, and checksum-validated donation address QR
 
 ## Next
 
@@ -22,8 +25,9 @@ This list separates implemented work from future capabilities. Prioritize correc
 - [ ] Add source adapters one at a time (CVE List V5, OSV, GitHub Advisories, EPSS, official advisories) only after rights, schema, and coverage review
 - [ ] Add EPSS and product/affected-version/exploit indicators with record-level provenance, plus filters for vendor, product, CVSS, KEV, and EPSS
 - [ ] Add RIR official-source allocation downloader with timestamps, hashes, source attribution, and conservative update policy
-- [ ] Add TUI/dashboard with truthful statistics, operation progress, and cancellation
-- [ ] Add evidence-aware asset search and historical observation comparison
+- [ ] Add model/vendor/OS/service fingerprints and evidence-aware device identification; clearly distinguish measured confirmation from inferred guesses
+- [ ] Add responsive TUI/dashboard with truthful statistics, natural-language request-to-plan review, operation progress, and cancellation
+- [ ] Add asset-history comparison and assessment planning with previewed exact scope, eligible asset count, checks, and truthful duration/permission status
 - [ ] Add non-destructive, opt-in scanning restricted to explicitly authorized exact targets and conservative limits
 - [ ] Add vulnerability correlation status model (confirmed/potential/unverified/not vulnerable/insufficient evidence), with no banner-only confirmation
 - [ ] Add optional private-by-default GitHub integration with secret detection/review and never-public-without-explicit-confirmation safeguards

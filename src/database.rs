@@ -1,5 +1,9 @@
-use crate::allocation::{numeric_ip, DelegatedRecord};
+use crate::{
+    allocation::{numeric_ip, DelegatedRecord},
+    asset::{self, AssetCategory, AuthorizationBasis, CanonicalTarget, IdentificationConfidence},
+};
 use anyhow::{bail, Context, Result};
+use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::{net::IpAddr, path::Path, time::Duration};
@@ -23,6 +27,40 @@ pub struct Observation {
     pub observed_at: String,
     pub evidence_json: String,
     pub authorized: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssetRecord {
+    pub id: i64,
+    pub target: String,
+    pub target_kind: String,
+    pub category: String,
+    pub label: Option<String>,
+    pub identification_confidence: String,
+    pub identification_basis: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub eligible_now: bool,
+    pub active_authorization_id: Option<i64>,
+    pub active_authorization_expires_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssetAuthorization {
+    pub id: i64,
+    pub basis: String,
+    pub asserted_by: String,
+    pub reference: String,
+    pub starts_at: String,
+    pub expires_at: String,
+    pub revoked_at: Option<String>,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AssetDetail {
+    pub asset: AssetRecord,
+    pub authorizations: Vec<AssetAuthorization>,
 }
 
 #[derive(Debug, Serialize)]
@@ -187,6 +225,57 @@ fn migrate(connection: &mut Connection) -> Result<()> {
             .commit()
             .context("committing online-sync schema migration")?;
     }
+
+    let version: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    if version < 5 {
+        let transaction = connection
+            .transaction()
+            .context("starting authorized asset inventory migration")?;
+        transaction
+            .execute_batch(
+                "CREATE TABLE assets(
+                id INTEGER PRIMARY KEY,
+                target TEXT NOT NULL UNIQUE,
+                target_kind TEXT NOT NULL CHECK(target_kind IN ('ip-address','dns-name')),
+                category TEXT NOT NULL CHECK(category IN (
+                    'router','network-appliance','server','linux-machine','windows-machine',
+                    'cctv-system','ip-camera','printer','industrial-equipment','atm',
+                    'iot-device','web-application','database','network-service'
+                )),
+                label TEXT,
+                identification_confidence TEXT NOT NULL CHECK(identification_confidence IN (
+                    'operator-confirmed','inferred','unknown'
+                )),
+                identification_basis TEXT NOT NULL CHECK(length(trim(identification_basis)) > 0),
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+             );
+             CREATE INDEX idx_assets_category ON assets(category,target);
+             CREATE TABLE asset_authorizations(
+                id INTEGER PRIMARY KEY,
+                asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+                basis TEXT NOT NULL CHECK(basis IN ('owned','explicit-authorization')),
+                asserted_by TEXT NOT NULL CHECK(length(trim(asserted_by)) > 0),
+                reference TEXT NOT NULL CHECK(length(trim(reference)) > 0),
+                starts_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                revoked_at TEXT,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                CHECK(expires_at > starts_at)
+             );
+             CREATE INDEX idx_asset_authorizations_asset_expiry
+                ON asset_authorizations(asset_id,revoked_at,expires_at);
+             INSERT INTO schema_migrations(version) VALUES(5);",
+            )
+            .context("applying authorized asset inventory migration")?;
+        transaction
+            .commit()
+            .context("committing authorized asset inventory migration")?;
+    }
     Ok(())
 }
 
@@ -257,6 +346,218 @@ pub fn observations_for_ip(connection: &Connection, ip: IpAddr) -> Result<Vec<Ob
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .context("reading observations")
+}
+
+pub fn register_asset(
+    connection: &Connection,
+    target: &CanonicalTarget,
+    category: AssetCategory,
+    label: Option<&str>,
+    confidence: IdentificationConfidence,
+    identification_basis: &str,
+) -> Result<bool> {
+    let identification_basis =
+        required_asset_text("identification basis", identification_basis, 512)?;
+    let label = label
+        .map(|value| required_asset_text("asset label", value, 200).map(str::to_owned))
+        .transpose()?;
+    let changed = connection.execute(
+        "INSERT OR IGNORE INTO assets(target,target_kind,category,label,identification_confidence,identification_basis)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            target.value(),
+            target.kind().as_str(),
+            category.as_str(),
+            label,
+            confidence.as_str(),
+            identification_basis,
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn create_asset_authorization(
+    connection: &Connection,
+    target: &CanonicalTarget,
+    basis: AuthorizationBasis,
+    asserted_by: &str,
+    reference: &str,
+    expires_at: &str,
+) -> Result<i64> {
+    let asserted_by = required_asset_text("asserted-by", asserted_by, 200)?;
+    let reference = required_asset_text("authorization reference", reference, 512)?;
+    let expires_at = asset::normalize_future_expiry(expires_at)?;
+    let starts_at = timestamp_now();
+    if expires_at <= starts_at {
+        bail!("authorization expiry must be after its start time");
+    }
+
+    let asset_id: Option<i64> = connection
+        .query_row(
+            "SELECT id FROM assets WHERE target=?1 AND target_kind=?2",
+            params![target.value(), target.kind().as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let asset_id = asset_id.with_context(|| {
+        format!(
+            "asset {} is not registered; register the exact target before authorizing it",
+            target.value()
+        )
+    })?;
+    connection.execute(
+        "INSERT INTO asset_authorizations(asset_id,basis,asserted_by,reference,starts_at,expires_at)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![asset_id, basis.as_str(), asserted_by, reference, starts_at, expires_at],
+    )?;
+    Ok(connection.last_insert_rowid())
+}
+
+pub fn revoke_asset_authorization(connection: &Connection, authorization_id: i64) -> Result<bool> {
+    let changed = connection.execute(
+        "UPDATE asset_authorizations SET revoked_at=?1 WHERE id=?2 AND revoked_at IS NULL",
+        params![timestamp_now(), authorization_id],
+    )?;
+    if changed > 0 {
+        return Ok(true);
+    }
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM asset_authorizations WHERE id=?1)",
+        [authorization_id],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        bail!("unknown asset authorization grant id {authorization_id}");
+    }
+    Ok(false)
+}
+
+pub fn list_assets(
+    connection: &Connection,
+    category: Option<AssetCategory>,
+    eligible_only: bool,
+) -> Result<Vec<AssetRecord>> {
+    read_asset_records(connection, category, eligible_only, None)
+}
+
+pub fn get_asset(connection: &Connection, target: &CanonicalTarget) -> Result<Option<AssetDetail>> {
+    let Some(asset) = read_asset_records(connection, None, false, Some(target.value()))?
+        .into_iter()
+        .next()
+    else {
+        return Ok(None);
+    };
+    let authorizations = read_asset_authorizations(connection, asset.id)?;
+    Ok(Some(AssetDetail {
+        asset,
+        authorizations,
+    }))
+}
+
+fn read_asset_records(
+    connection: &Connection,
+    category: Option<AssetCategory>,
+    eligible_only: bool,
+    target: Option<&str>,
+) -> Result<Vec<AssetRecord>> {
+    let now = timestamp_now();
+    let mut statement = connection.prepare(
+        "SELECT a.id,a.target,a.target_kind,a.category,a.label,a.identification_confidence,
+                a.identification_basis,a.created_at,a.updated_at,
+                EXISTS(SELECT 1 FROM asset_authorizations x
+                    WHERE x.asset_id=a.id AND x.revoked_at IS NULL
+                      AND x.starts_at<=?1 AND x.expires_at>?1),
+                (SELECT x.id FROM asset_authorizations x
+                    WHERE x.asset_id=a.id AND x.revoked_at IS NULL
+                      AND x.starts_at<=?1 AND x.expires_at>?1
+                    ORDER BY x.expires_at DESC,x.id DESC LIMIT 1),
+                (SELECT x.expires_at FROM asset_authorizations x
+                    WHERE x.asset_id=a.id AND x.revoked_at IS NULL
+                      AND x.starts_at<=?1 AND x.expires_at>?1
+                    ORDER BY x.expires_at DESC,x.id DESC LIMIT 1)
+         FROM assets a
+         WHERE (?2 IS NULL OR a.category=?2)
+           AND (?3=0 OR EXISTS(SELECT 1 FROM asset_authorizations x
+                WHERE x.asset_id=a.id AND x.revoked_at IS NULL
+                  AND x.starts_at<=?1 AND x.expires_at>?1))
+           AND (?4 IS NULL OR a.target=?4)
+         ORDER BY a.target ASC",
+    )?;
+    let rows = statement.query_map(
+        params![
+            now,
+            category.map(AssetCategory::as_str),
+            i64::from(eligible_only),
+            target,
+        ],
+        |row| {
+            Ok(AssetRecord {
+                id: row.get(0)?,
+                target: row.get(1)?,
+                target_kind: row.get(2)?,
+                category: row.get(3)?,
+                label: row.get(4)?,
+                identification_confidence: row.get(5)?,
+                identification_basis: row.get(6)?,
+                created_at: row.get(7)?,
+                updated_at: row.get(8)?,
+                eligible_now: row.get::<_, i64>(9)? != 0,
+                active_authorization_id: row.get(10)?,
+                active_authorization_expires_at: row.get(11)?,
+            })
+        },
+    )?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("reading local asset inventory")
+}
+
+fn read_asset_authorizations(
+    connection: &Connection,
+    asset_id: i64,
+) -> Result<Vec<AssetAuthorization>> {
+    let now = timestamp_now();
+    let mut statement = connection.prepare(
+        "SELECT id,basis,asserted_by,reference,starts_at,expires_at,revoked_at
+         FROM asset_authorizations WHERE asset_id=?1 ORDER BY created_at DESC,id DESC",
+    )?;
+    let rows = statement.query_map([asset_id], |row| {
+        let starts_at: String = row.get(4)?;
+        let expires_at: String = row.get(5)?;
+        let revoked_at: Option<String> = row.get(6)?;
+        let status = if revoked_at.is_some() {
+            "revoked"
+        } else if starts_at > now {
+            "not-yet-active"
+        } else if expires_at <= now {
+            "expired"
+        } else {
+            "operator-asserted-active"
+        };
+        Ok(AssetAuthorization {
+            id: row.get(0)?,
+            basis: row.get(1)?,
+            asserted_by: row.get(2)?,
+            reference: row.get(3)?,
+            starts_at,
+            expires_at,
+            revoked_at,
+            status: status.to_string(),
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("reading asset authorization history")
+}
+
+fn required_asset_text<'a>(field: &str, value: &'a str, max_bytes: usize) -> Result<&'a str> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > max_bytes || value.contains('\0') {
+        bail!("{field} must contain 1 to {max_bytes} bytes and no NUL characters");
+    }
+    Ok(value)
+}
+
+fn timestamp_now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 pub fn upsert_cve(connection: &Connection, record: &CveRecord) -> Result<()> {
@@ -556,6 +857,8 @@ pub fn record_sync_error(connection: &Connection, source_id: &str, error: &str) 
 pub struct Counts {
     pub allocations: u64,
     pub observations: u64,
+    pub assets: u64,
+    pub eligible_assets: u64,
     pub vulnerabilities: u64,
     pub active_kev_entries: u64,
 }
@@ -565,6 +868,16 @@ pub fn counts(connection: &Connection) -> Result<Counts> {
         allocations: connection.query_row("SELECT count(*) FROM allocations", [], |r| r.get(0))?,
         observations: connection
             .query_row("SELECT count(*) FROM observations", [], |r| r.get(0))?,
+        assets: connection.query_row("SELECT count(*) FROM assets", [], |r| r.get(0))?,
+        eligible_assets: connection.query_row(
+            "SELECT count(*) FROM assets a WHERE EXISTS(
+                SELECT 1 FROM asset_authorizations x WHERE x.asset_id=a.id
+                    AND x.revoked_at IS NULL
+                    AND x.starts_at<=?1 AND x.expires_at>?1
+             )",
+            [timestamp_now()],
+            |r| r.get(0),
+        )?,
         vulnerabilities: connection
             .query_row("SELECT count(*) FROM vulnerabilities", [], |r| r.get(0))?,
         active_kev_entries: connection.query_row(
@@ -670,5 +983,234 @@ mod tests {
         assert_eq!(counts(&db).unwrap().vulnerabilities, 1);
         assert_eq!(source_sync_states(&db).unwrap().len(), 2);
         assert_eq!(integrity_check(&db).unwrap(), "ok");
+    }
+
+    #[test]
+    fn asset_inventory_migration_preserves_v4_data_and_does_not_promote_legacy_flags() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        migrate(&mut db).unwrap();
+        db.execute_batch(
+            "DROP TABLE asset_authorizations;
+             DROP TABLE assets;
+             DELETE FROM schema_migrations WHERE version=5;",
+        )
+        .unwrap();
+
+        let allocation =
+            parse_delegated_line("apnic|IQ|ipv4|192.0.2.0|256|20250101|allocated", Some("IQ"))
+                .unwrap()
+                .unwrap();
+        import_allocation(&db, &allocation, "v4 fixture").unwrap();
+        add_observation(
+            &db,
+            "192.0.2.1".parse().unwrap(),
+            "manual",
+            "legacy-authorized-flag",
+            "{\"fixture\":true}",
+            true,
+        )
+        .unwrap();
+        add_observation(
+            &db,
+            "192.0.2.2".parse().unwrap(),
+            "manual",
+            "legacy-unauthorized-flag",
+            "{\"fixture\":true}",
+            false,
+        )
+        .unwrap();
+        upsert_cve(
+            &db,
+            &CveRecord {
+                id: "CVE-2021-1234".to_string(),
+                summary: "Preserved v4 CVE fixture".to_string(),
+                published: Some("2021-01-01T00:00:00Z".to_string()),
+                modified: Some("2021-01-02T00:00:00Z".to_string()),
+                severity: Some("HIGH".to_string()),
+                cvss: Some(8.1),
+                kev: false,
+                source: "v4 fixture".to_string(),
+                source_id: "nvd".to_string(),
+                source_url: Some("https://nvd.nist.gov/vuln/detail/CVE-2021-1234".to_string()),
+            },
+        )
+        .unwrap();
+        set_source_interval(&db, "nvd", 14_400).unwrap();
+
+        migrate(&mut db).unwrap();
+        migrate(&mut db).unwrap();
+
+        assert_eq!(
+            find_allocations(&db, "192.0.2.1".parse().unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            observations_for_ip(&db, "192.0.2.1".parse().unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        let legacy_flag: bool = db
+            .query_row(
+                "SELECT authorized FROM observations WHERE source='legacy-authorized-flag'",
+                [],
+                |row| Ok(row.get::<_, i64>(0)? != 0),
+            )
+            .unwrap();
+        assert!(legacy_flag);
+        assert_eq!(
+            get_cve(&db, "CVE-2021-1234").unwrap().unwrap().summary,
+            "Preserved v4 CVE fixture"
+        );
+        assert_eq!(
+            source_sync_states(&db)
+                .unwrap()
+                .iter()
+                .find(|source| source.source_id == "nvd")
+                .unwrap()
+                .interval_seconds,
+            14_400
+        );
+        assert_eq!(counts(&db).unwrap().assets, 0);
+        assert_eq!(counts(&db).unwrap().eligible_assets, 0);
+        assert!(db
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query([])
+            .unwrap()
+            .next()
+            .unwrap()
+            .is_none());
+        assert_eq!(integrity_check(&db).unwrap(), "ok");
+    }
+
+    #[test]
+    fn asset_eligibility_requires_an_exact_active_unexpired_nonrevoked_grant() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        migrate(&mut db).unwrap();
+
+        let target = asset::canonicalize_target("Router.Example.com.").unwrap();
+        assert!(register_asset(
+            &db,
+            &target,
+            AssetCategory::Router,
+            Some("lab gateway"),
+            IdentificationConfidence::Inferred,
+            "operator inventory entry",
+        )
+        .unwrap());
+        let duplicate = asset::canonicalize_target("router.example.com").unwrap();
+        assert!(!register_asset(
+            &db,
+            &duplicate,
+            AssetCategory::Server,
+            None,
+            IdentificationConfidence::Unknown,
+            "duplicate must not overwrite the registered category",
+        )
+        .unwrap());
+        assert!(list_assets(&db, None, true).unwrap().is_empty());
+        assert_eq!(counts(&db).unwrap().eligible_assets, 0);
+        assert!(db
+            .execute(
+                "INSERT INTO asset_authorizations(asset_id,basis,asserted_by,reference,starts_at,expires_at)
+                 VALUES(999,'owned','test operator','fixture','2020-01-01T00:00:00.000Z','2099-01-01T00:00:00.000Z')",
+                [],
+            )
+            .is_err());
+
+        let id = create_asset_authorization(
+            &db,
+            &target,
+            AuthorizationBasis::ExplicitAuthorization,
+            "test operator",
+            "engagement TEST-42; reference only",
+            "2099-01-01T00:00:00Z",
+        )
+        .unwrap();
+        let eligible = list_assets(&db, Some(AssetCategory::Router), true).unwrap();
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(eligible[0].target, "router.example.com");
+        assert_eq!(eligible[0].identification_confidence, "inferred");
+        assert_eq!(eligible[0].active_authorization_id, Some(id));
+        assert_eq!(counts(&db).unwrap().eligible_assets, 1);
+
+        let detail = get_asset(&db, &target).unwrap().unwrap();
+        assert_eq!(detail.authorizations[0].status, "operator-asserted-active");
+        assert!(revoke_asset_authorization(&db, id).unwrap());
+        assert!(!revoke_asset_authorization(&db, id).unwrap());
+        assert!(list_assets(&db, None, true).unwrap().is_empty());
+        assert_eq!(
+            get_asset(&db, &target).unwrap().unwrap().authorizations[0].status,
+            "revoked"
+        );
+        assert!(create_asset_authorization(
+            &db,
+            &asset::canonicalize_target("unregistered.example").unwrap(),
+            AuthorizationBasis::Owned,
+            "test operator",
+            "reference only",
+            "2099-01-01T00:00:00Z",
+        )
+        .is_err());
+        assert_eq!(integrity_check(&db).unwrap(), "ok");
+    }
+
+    #[test]
+    fn expired_and_not_yet_active_grants_are_not_eligible() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        migrate(&mut db).unwrap();
+        let target = asset::canonicalize_target("198.51.100.50").unwrap();
+        register_asset(
+            &db,
+            &target,
+            AssetCategory::IpCamera,
+            None,
+            IdentificationConfidence::Unknown,
+            "asset target only; device identity unknown",
+        )
+        .unwrap();
+        let id = create_asset_authorization(
+            &db,
+            &target,
+            AuthorizationBasis::Owned,
+            "test operator",
+            "inventory reference",
+            "2099-01-01T00:00:00Z",
+        )
+        .unwrap();
+
+        db.execute(
+            "UPDATE asset_authorizations SET starts_at='2098-01-01T00:00:00.000Z',expires_at='2099-01-01T00:00:00.000Z' WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+        assert!(list_assets(&db, None, true).unwrap().is_empty());
+        assert_eq!(
+            get_asset(&db, &target).unwrap().unwrap().authorizations[0].status,
+            "not-yet-active"
+        );
+
+        db.execute(
+            "UPDATE asset_authorizations SET starts_at='2020-01-01T00:00:00.000Z',expires_at='2021-01-01T00:00:00.000Z' WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+        assert!(list_assets(&db, None, true).unwrap().is_empty());
+        assert_eq!(
+            get_asset(&db, &target).unwrap().unwrap().authorizations[0].status,
+            "expired"
+        );
+        db.execute(
+            "UPDATE asset_authorizations SET expires_at=?1 WHERE id=?2",
+            params![timestamp_now(), id],
+        )
+        .unwrap();
+        assert!(list_assets(&db, None, true).unwrap().is_empty());
     }
 }

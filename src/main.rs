@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use openradar::{allocation::parse_delegated_line, database, sync, vulnerability};
+use openradar::{allocation::parse_delegated_line, asset, database, sync, vulnerability};
 use rusqlite::Connection;
 use std::{
     fs::File,
@@ -55,6 +55,11 @@ enum Command {
         )]
         authorized: bool,
     },
+    /// Manage the local asset inventory and expiring operator-asserted authorizations.
+    Assets {
+        #[command(subcommand)]
+        action: AssetAction,
+    },
     /// Import a downloaded NVD JSON feed from a local file (offline fallback).
     ImportNvd { file: PathBuf },
     /// Import a downloaded CISA KEV JSON snapshot from a local file (offline fallback).
@@ -95,6 +100,48 @@ enum SyncAction {
     },
     /// Run the foreground watcher; stop with Ctrl-C.
     Watch,
+}
+
+#[derive(Subcommand, Debug)]
+enum AssetAction {
+    /// Register one exact IP address or DNS name; this performs no network request.
+    Register {
+        target: String,
+        #[arg(long, value_enum)]
+        category: asset::AssetCategory,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, value_enum, default_value = "unknown")]
+        confidence: asset::IdentificationConfidence,
+        #[arg(long)]
+        identification_basis: String,
+    },
+    /// List locally registered assets and their current eligibility state.
+    List {
+        #[arg(long, value_enum)]
+        category: Option<asset::AssetCategory>,
+    },
+    /// Preview only assets with a matching, unrevoked, unexpired authorization assertion.
+    Eligible {
+        #[arg(long, value_enum)]
+        category: Option<asset::AssetCategory>,
+    },
+    /// Show one exact asset and its authorization assertion history.
+    Show { target: String },
+    /// Add a time-bounded authorization assertion to one registered exact target.
+    Authorize {
+        target: String,
+        #[arg(long, value_enum)]
+        basis: asset::AuthorizationBasis,
+        #[arg(long)]
+        asserted_by: String,
+        #[arg(long)]
+        reference: String,
+        #[arg(long)]
+        expires_at: String,
+    },
+    /// Revoke a grant by its ID from `assets show`; this makes it ineligible immediately.
+    Revoke { authorization_id: i64 },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -316,6 +363,85 @@ fn main() -> Result<()> {
             );
             println!("This command made no network requests.");
         }
+        Command::Assets { action } => match action {
+            AssetAction::Register {
+                target,
+                category,
+                label,
+                confidence,
+                identification_basis,
+            } => {
+                let target = asset::canonicalize_target(&target)?;
+                let added = database::register_asset(
+                    &connection,
+                    &target,
+                    category,
+                    label.as_deref(),
+                    confidence,
+                    &identification_basis,
+                )?;
+                println!(
+                    "{}",
+                    if added {
+                        "Asset registered locally."
+                    } else {
+                        "Asset already exists; existing record was not changed."
+                    }
+                );
+                println!("No target network requests were made.");
+            }
+            AssetAction::List { category } => {
+                json(&database::list_assets(&connection, category, false)?)?;
+            }
+            AssetAction::Eligible { category } => {
+                json(&database::list_assets(&connection, category, true)?)?;
+                eprintln!("Eligibility is an operator assertion only; no assessment was started.");
+                eprintln!("No target network requests were made.");
+            }
+            AssetAction::Show { target } => {
+                let target = asset::canonicalize_target(&target)?;
+                let detail = database::get_asset(&connection, &target)?;
+                let detail = detail
+                    .with_context(|| format!("asset {} is not registered", target.value()))?;
+                json(&detail)?;
+                eprintln!("No target network requests were made.");
+            }
+            AssetAction::Authorize {
+                target,
+                basis,
+                asserted_by,
+                reference,
+                expires_at,
+            } => {
+                let target = asset::canonicalize_target(&target)?;
+                let id = database::create_asset_authorization(
+                    &connection,
+                    &target,
+                    basis,
+                    &asserted_by,
+                    &reference,
+                    &expires_at,
+                )?;
+                println!(
+                    "Authorization assertion {id} recorded for exact target {}.",
+                    target.value()
+                );
+                println!("This is not independent proof of ownership or permission.");
+                println!("No target network requests were made.");
+            }
+            AssetAction::Revoke { authorization_id } => {
+                let revoked = database::revoke_asset_authorization(&connection, authorization_id)?;
+                println!(
+                    "{}",
+                    if revoked {
+                        "Authorization revoked."
+                    } else {
+                        "Authorization was already revoked."
+                    }
+                );
+                println!("No target network requests were made.");
+            }
+        },
         Command::ImportNvd { file } => {
             let result = vulnerability::import_nvd_file(&mut connection, &file)?;
             json(&result)?;
