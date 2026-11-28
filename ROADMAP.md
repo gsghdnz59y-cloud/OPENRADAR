@@ -9,9 +9,10 @@ This list separates implemented work from future capabilities. Prioritize correc
 - [x] Offline NVD JSON import and local CVE search
 - [x] Offline CISA KEV snapshot import, atomic activation, entry history, and active-catalog search
 - [x] Integrity check, backup, CLI status, install/uninstall, CI
-- [x] Additive schema v4–v6 source provenance/synchronization, asset/authorization, and CISA metadata migrations, preserving existing data
+- [x] Additive schema v4–v7 source provenance/synchronization, asset/authorization, CISA metadata, and NVD corpus opt-out migrations, preserving existing data
 - [x] Online CISA KEV sync with bounded download, conditional requests, CWE/forensic-triage preservation in active/history rows, atomic activation, and malformed-refresh preservation tests
 - [x] Online NVD CVE API bootstrap/page resume/delta sync with bounded responses, conservative pacing, retries, provenance, and transactional checkpoints
+- [x] Exact-CVE NVD API lookup with bounded single-record caching; default sync is CISA-only and unattended NVD corpus sync is disabled
 - [x] Source status, error persistence, pause/resume, configurable intervals, and foreground watcher
 - [x] Local mock-server tests for conditional requests, rollback, retries, duplicate/update behavior, and failed-page cursor safety
 - [x] Local exact-target asset registry for requested device categories, operator-recorded identification confidence, expiring/revocable authorization assertions, and fail-closed eligibility preview

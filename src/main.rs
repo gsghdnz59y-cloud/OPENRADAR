@@ -27,7 +27,7 @@ enum Command {
     Status,
     /// Run SQLite's integrity check.
     DbCheck,
-    /// Synchronize official vulnerability sources; with no subcommand, runs all enabled sources.
+    /// Synchronize online vulnerability sources; defaults to the lightweight CISA KEV snapshot.
     Sync {
         #[command(subcommand)]
         action: Option<SyncAction>,
@@ -72,15 +72,17 @@ enum Command {
     },
     /// Search the active CISA Known Exploited Vulnerabilities catalog.
     KevSearch { query: String },
+    /// Look up exactly one CVE through NVD and cache only its response.
+    CveLookup { cve_id: String },
     /// Create a consistent SQLite snapshot; output must not already exist.
     Backup { output: PathBuf },
 }
 
 #[derive(Subcommand, Debug)]
 enum SyncAction {
-    /// Run a one-shot synchronization. NVD bootstrap can be bounded and resumed with --max-pages.
+    /// Run a one-shot sync. The default is CISA KEV; NVD corpus sync requires an explicit source.
     Run {
-        #[arg(long, value_enum, default_value = "all")]
+        #[arg(long, value_enum, default_value = "cisa-kev")]
         source: SyncSource,
         #[arg(long)]
         max_pages: Option<u64>,
@@ -305,7 +307,7 @@ fn main() -> Result<()> {
             }
         }
         Command::Sync { action } => match action {
-            None => run_sync(&mut connection, SyncSource::All, None)?,
+            None => run_sync(&mut connection, SyncSource::CisaKev, None)?,
             Some(SyncAction::Run { source, max_pages }) => {
                 run_sync(&mut connection, source, max_pages)?;
             }
@@ -463,6 +465,13 @@ fn main() -> Result<()> {
             )?)?;
         }
         Command::KevSearch { query } => json(&database::search_kev(&connection, &query)?)?,
+        Command::CveLookup { cve_id } => {
+            let cve_id = vulnerability::parse_cve_id(&cve_id)?;
+            match sync::lookup_nvd_cve(&mut connection, &cve_id)? {
+                Some(record) => json(&record)?,
+                None => println!("NVD has no matching record for {cve_id}."),
+            }
+        }
         Command::Backup { output } => {
             if output.exists() {
                 bail!(
@@ -488,4 +497,21 @@ struct IpLookup {
     address: String,
     allocations: Vec<database::AllocationMatch>,
     observations: Vec<database::Observation>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_sync_run_uses_cisa_not_the_nvd_corpus() {
+        let cli = Cli::try_parse_from(["openradar", "sync", "run"]).unwrap();
+        let Command::Sync {
+            action: Some(SyncAction::Run { source, .. }),
+        } = cli.command
+        else {
+            panic!("expected sync run command");
+        };
+        assert!(matches!(source, SyncSource::CisaKev));
+    }
 }

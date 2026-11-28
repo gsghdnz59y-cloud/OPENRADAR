@@ -6,15 +6,15 @@
 
 See [`CHANGELOG.md`](CHANGELOG.md) for the unreleased incremental history.
 
-OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 and other Linux systems. Synchronized data is cached in a local SQLite database for search and outage resilience. Network access occurs only when a sync command or the explicitly started foreground watcher is used; startup, status, and local lookups do not contact external services.
+OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 and other Linux systems. Retrieved data is cached in a local SQLite database for search and outage resilience. Network access occurs only when an online CVE lookup, sync command, or explicitly started foreground watcher is used; startup, status, and local-only lookups do not contact external services.
 
 ## Implemented today
 
 - Rust CLI with `sync run`, `sync status`, `sync pause`, `sync resume`, `sync set-interval`, and `sync watch`, alongside local lookup/import and backup commands.
-- Additive SQLite v4–v6 migrations for per-source synchronization state, an exact-target asset inventory with expiring/revocable authorization assertions, and CISA KEV metadata; existing workspace records are preserved.
+- Additive SQLite v4–v7 migrations for per-source synchronization state, an exact-target asset inventory with expiring/revocable authorization assertions, CISA KEV metadata, and opt-out from unattended NVD corpus sync; existing workspace records are preserved.
 - IPv4/IPv6 range parsing for RIR delegated extended files, optional country filter (defaults to Iraq, `IQ`), and exact local IP-in-allocation lookups.
 - Local asset registration for the requested device categories, operator-recorded identification confidence, target canonicalization without DNS resolution, and eligibility preview limited to the exact registered IP/DNS target with a current, unrevoked, unexpired authorization assertion.
-- NVD 2.0/legacy local imports plus online NVD CVE API bootstrap, persisted page checkpoints, last-modified delta windows with overlap, safe upserts, source links, and conservative request pacing. `NVD_API_KEY` is optional; it is read only from the process environment.
+- Online exact-CVE NVD lookup using the API's `cveIds` filter, caching only the selected returned record with provenance and shared request throttling; the much larger paginated corpus sync remains an explicit optional operation. `NVD_API_KEY` is optional and read only from the process environment.
 - Online CISA KEV snapshot retrieval with ETag/Last-Modified conditional requests, bounded response size, validation, atomic activation, version/date metadata, record provenance, per-entry history, and preservation of optional CWE and forensic-triage fields; local file import remains available as an optional offline recovery path.
 - Bounded retries for transient network/server/rate-limit failures, honoring numeric and HTTP-date `Retry-After` values without shortening provider-specified delays; saved error status, configurable intervals, and a foreground schedule watcher with persisted pause/resume state.
 - Backup command using SQLite `VACUUM INTO`; it refuses to overwrite an existing backup.
@@ -58,7 +58,8 @@ cargo build --release --locked
 ```sh
 openradar init
 openradar status
-openradar sync run --source cisa-kev
+openradar sync run
+openradar cve-lookup CVE-2024-1234  # replace with the CVE identifier you need
 openradar ip 192.0.2.10
 ```
 
@@ -112,31 +113,30 @@ openradar assets revoke GRANT_ID_FROM_ASSETS_SHOW
 
 The TEST-NET address above is documentation-only; the commands make no target requests. Choose a real, future RFC 3339 expiry when recording a grant. Store only a non-sensitive reference to the authorization record—not contracts, credentials, customer data, or evidence files. `operator-confirmed` and an active grant remain operator assertions; OPENRADAR does not independently verify device identity, ownership, or permission. `assets eligible` is a local preview only and does not start an assessment. Existing `observations.authorized` flags are legacy annotations and are never promoted to authorization grants.
 
-### Online NVD synchronization and CVE search
+### Online NVD lookup and local CVE search
 
-Run a resumable NVD bootstrap (the API's full corpus can take time), optionally limiting the first invocation to a page count:
+An NVD corpus download is not required. Request one CVE by its exact identifier:
 
 ```sh
-openradar sync run --source nvd --max-pages 1
-openradar sync status
-openradar sync run --source nvd --max-pages 1  # resumes from the saved page cursor
+openradar cve-lookup CVE-2024-1234  # replace with the CVE identifier you need
 ```
 
-Use `--max-pages` only to bound the initial bootstrap; rerun it to resume from the saved page cursor. Delta windows must run without `--max-pages`: because the NVD API uses mutable offset pagination, an interrupted delta restarts that fixed window from offset zero and idempotently replays the pages before advancing its watermark. NVD API calls are paced conservatively, serialized across local processes with a database-backed source lease, responses are size/time bounded, and each page's records and checkpoint commit together. After bootstrap, later runs use a last-modified window with a one-hour overlap to reduce boundary gaps. Provide an optional NVD API key through the `NVD_API_KEY` environment variable; do not put it in source code, CLI arguments, or a committed config file. This implementation does not verify API keys or require one.
+The command contacts only the official NVD CVE API with that exact `cveIds` filter, applies shared six-second pacing and a bounded response, validates that exactly the requested CVE was returned, and stores only that record. Use `cve-search` to search previously cached NVD/CISA-linked CVEs locally; those local searches make no network requests. Provide an optional NVD API key through the `NVD_API_KEY` environment variable; do not put it in source code, CLI arguments, or a committed config file. The key is not required for low-volume lookups.
 
 ```sh
 openradar cve-search CVE --severity CRITICAL
 openradar cve-search "remote code execution" --severity HIGH
 ```
 
-The current NVD normalizer stores CVE ID, English description, publication/modification dates, and CVSS score/severity when supplied. It does not yet ingest CPE applicability, CWE, or affected-product/configuration data; product/vendor matching, EPSS, and exploit-availability filters are not implemented. NVD metadata is cached locally and remains searchable while offline. The catalog is reference data and does not establish that any asset is affected or vulnerable.
+The current NVD normalizer stores CVE ID, English description, publication/modification dates, and CVSS score/severity when supplied. It does not yet ingest CPE applicability, CWE, or affected-product/configuration data; product/vendor matching, EPSS, and multi-source exploit indicators are not implemented. A cached NVD record remains searchable while offline. A CVE record is reference data and does not establish that any asset is affected or vulnerable.
+
+Full-corpus NVD synchronization remains a deliberate opt-in via `openradar sync run --source nvd`; `--source all` also includes it. It may populate a large local index and is not needed for exact-CVE lookups. Schema v7 disables its unattended watcher by default, and `openradar sync` or `openradar sync run` without a source performs only the lightweight CISA KEV snapshot sync.
 
 ### Scheduled synchronization controls
 
 The watcher is an operator-started foreground process. Its interval and pause state are stored in the workspace; it polls due work every 30 seconds and retries recorded source failures after a backoff. Use an OS service manager yourself if unattended operation is wanted; no service unit is installed by this increment.
 
 ```sh
-openradar sync set-interval nvd 2        # NVD minimum: two hours
 openradar sync set-interval cisa-kev 6
 openradar sync watch                      # Ctrl-C to stop
 openradar sync pause                      # pauses the watcher, not one-shot sync
@@ -145,6 +145,8 @@ openradar sync status
 ```
 
 `openradar sync status` reads the database only. Root `openradar status` also runs fixed local version checks for optional tools; neither status command makes external network requests. Pause prevents the watcher from starting further scheduled jobs after its next check; it does not cancel a sync already in progress. `sync run` is an explicit one-shot request and is not suppressed by watcher pause state.
+
+Schema v7 disables NVD bulk synchronization in the watcher by default. The interval setting alone does not enable it; exact `cve-lookup` requests remain the normal NVD path, while full-corpus sync requires the explicit `sync run --source nvd` command.
 
 ### Import an NVD feed from a local file (fallback)
 

@@ -301,6 +301,26 @@ fn migrate(connection: &mut Connection) -> Result<()> {
             .commit()
             .context("committing CISA KEV metadata migration")?;
     }
+
+    let version: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    if version < 7 {
+        let transaction = connection
+            .transaction()
+            .context("starting online-first NVD lookup migration")?;
+        transaction
+            .execute_batch(
+                "UPDATE source_sync_state SET enabled=0 WHERE source_id='nvd';
+                 INSERT INTO schema_migrations(version) VALUES(7);",
+            )
+            .context("disabling unattended NVD corpus synchronization")?;
+        transaction
+            .commit()
+            .context("committing online-first NVD lookup migration")?;
+    }
     Ok(())
 }
 
@@ -1032,6 +1052,8 @@ mod tests {
                 applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
              );
              INSERT INTO schema_migrations(version) VALUES(1),(2),(3),(4),(5);
+             CREATE TABLE source_sync_state(source_id TEXT PRIMARY KEY,enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
+             INSERT INTO source_sync_state(source_id,enabled) VALUES('nvd',1),('cisa-kev',1);
              CREATE TABLE kev_entries(
                 cve_id TEXT PRIMARY KEY, vendor_project TEXT NOT NULL, product TEXT NOT NULL,
                 vulnerability_name TEXT NOT NULL, date_added TEXT NOT NULL, short_description TEXT NOT NULL,
@@ -1079,7 +1101,15 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
+        let nvd_enabled: i64 = db
+            .query_row(
+                "SELECT enabled FROM source_sync_state WHERE source_id='nvd'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(nvd_enabled, 0);
     }
 
     #[test]
@@ -1094,7 +1124,7 @@ mod tests {
              ALTER TABLE kev_entries DROP COLUMN cwes_json;
              ALTER TABLE kev_entry_history DROP COLUMN forensic_triage;
              ALTER TABLE kev_entry_history DROP COLUMN cwes_json;
-             DELETE FROM schema_migrations WHERE version IN (5,6);",
+             DELETE FROM schema_migrations WHERE version IN (5,6,7);",
         )
         .unwrap();
 

@@ -15,6 +15,7 @@ pub const CISA_KEV_URL: &str =
     "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 const NVD_PAGE_SIZE: u64 = 2_000;
 const NVD_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const NVD_LOOKUP_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const CISA_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ATTEMPTS: usize = 3;
 const WATCH_POLL_SECONDS: u64 = 30;
@@ -94,6 +95,108 @@ pub fn run_selected(
         summary.sources.push(result);
     }
     Ok(summary)
+}
+
+/// Fetch one exact CVE record from NVD and cache only that returned record.
+pub fn lookup_nvd_cve(
+    connection: &mut Connection,
+    cve_id: &str,
+) -> Result<Option<database::CveRecord>> {
+    lookup_nvd_cve_at(
+        connection,
+        NVD_API_URL,
+        cve_id,
+        Duration::from_secs(6),
+        Duration::from_secs(6),
+    )
+}
+
+fn lookup_nvd_cve_at(
+    connection: &mut Connection,
+    url: &str,
+    cve_id: &str,
+    min_spacing: Duration,
+    retry_base: Duration,
+) -> Result<Option<database::CveRecord>> {
+    let cve_id = vulnerability::parse_cve_id(cve_id)?;
+    let lease_owner = try_acquire_source_lease(connection, "nvd")?
+        .context("another NVD request is active; retry the CVE lookup shortly")?;
+    let result = lookup_nvd_cve_under_lease(
+        connection,
+        url,
+        &cve_id,
+        min_spacing,
+        retry_base,
+        &lease_owner,
+    );
+    let release = release_source_lease(connection, "nvd", &lease_owner);
+    match (result, release) {
+        (Ok(record), Ok(())) => Ok(record),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(release_error)) => Err(release_error),
+        (Err(error), Err(release_error)) => Err(error.context(format!(
+            "also failed to release the NVD request lease: {release_error}"
+        ))),
+    }
+}
+
+fn lookup_nvd_cve_under_lease(
+    connection: &mut Connection,
+    url: &str,
+    cve_id: &str,
+    min_spacing: Duration,
+    retry_base: Duration,
+    lease_owner: &str,
+) -> Result<Option<database::CveRecord>> {
+    let state = read_nvd_state(connection)?;
+    wait_for_nvd_spacing(state.last_request_at.as_deref(), min_spacing)?;
+    record_request_attempt(connection, "nvd", lease_owner)?;
+
+    let mut headers = Vec::new();
+    if let Ok(api_key) = std::env::var("NVD_API_KEY") {
+        if !api_key.trim().is_empty() {
+            headers.push((HeaderName::from_static("apikey"), api_key));
+        }
+    }
+    let payload = http_get(
+        &http_client()?,
+        url,
+        &[("cveIds".to_string(), cve_id.to_string())],
+        &headers,
+        NVD_LOOKUP_MAX_RESPONSE_BYTES,
+        retry_base,
+    )?;
+    if payload.status != reqwest::StatusCode::OK {
+        bail!(
+            "NVD CVE API returned unexpected HTTP status {}",
+            payload.status
+        );
+    }
+    let document: Value =
+        serde_json::from_slice(&payload.body).context("parsing NVD CVE lookup JSON")?;
+    let total = document
+        .get("totalResults")
+        .and_then(Value::as_u64)
+        .context("NVD CVE lookup is missing a valid totalResults value")?;
+    if total == 0 {
+        return Ok(None);
+    }
+    if total != 1 {
+        bail!("exact NVD CVE lookup returned {total} records instead of one");
+    }
+    let (mut records, skipped) = vulnerability::normalize_nvd_page(&document, "NVD CVE API")?;
+    if skipped != 0 || records.len() != 1 {
+        bail!("NVD exact CVE lookup did not contain one valid CVE record");
+    }
+    let record = records.remove(0);
+    if record.id != cve_id {
+        bail!(
+            "NVD exact CVE lookup returned a different identifier: {}",
+            record.id
+        );
+    }
+    database::upsert_cve(connection, &record)?;
+    Ok(Some(record))
 }
 
 fn run_source(
@@ -956,6 +1059,40 @@ mod tests {
         format!(
             r#"{{"startIndex":{start},"totalResults":{total},"resultsPerPage":1,"vulnerabilities":[{{"cve":{{"id":"{id}","published":"2026-11-01T00:00:00.000Z","lastModified":"{modified}","descriptions":[{{"lang":"en","value":"{summary}"}}],"metrics":{{"cvssMetricV31":[{{"cvssData":{{"baseScore":9.8,"baseSeverity":"CRITICAL"}}}}]}}}}}}]}}"#
         )
+    }
+
+    #[test]
+    fn nvd_exact_lookup_uses_cve_filter_and_caches_only_the_returned_record() {
+        let mut db = memory_db();
+        let fixture_id = "CVE-2099-10000";
+        let (url, server) = serve(vec![response(
+            "200 OK",
+            &nvd_page(
+                0,
+                1,
+                fixture_id,
+                "Synthetic exact-lookup fixture",
+                "2026-11-25T12:00:00.000Z",
+            ),
+            "",
+        )]);
+
+        let record = lookup_nvd_cve_at(&mut db, &url, fixture_id, Duration::ZERO, Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let requests = server.join().unwrap();
+
+        assert!(requests[0].contains("GET /?cveIds=CVE-2099-10000 HTTP/1.1"));
+        assert!(!requests[0].contains("startIndex="));
+        assert!(!requests[0].contains("resultsPerPage="));
+        assert_eq!(record.id, fixture_id);
+        assert_eq!(record.source_id, "nvd");
+        assert_eq!(database::counts(&db).unwrap().vulnerabilities, 1);
+        assert_eq!(
+            database::get_cve(&db, fixture_id).unwrap().unwrap().summary,
+            "Synthetic exact-lookup fixture"
+        );
+        assert!(database::get_cve(&db, "CVE-2099-10001").unwrap().is_none());
     }
 
     #[test]
