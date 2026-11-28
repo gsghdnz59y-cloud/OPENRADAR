@@ -115,6 +115,8 @@ pub struct KevEntry {
     pub due_date: Option<String>,
     pub known_ransomware_campaign_use: Option<String>,
     pub notes: Option<String>,
+    pub cwes: Vec<String>,
+    pub forensic_triage: Option<String>,
 }
 
 pub fn open(path: &Path) -> Result<Connection> {
@@ -275,6 +277,29 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         transaction
             .commit()
             .context("committing authorized asset inventory migration")?;
+    }
+
+    let version: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    if version < 6 {
+        let transaction = connection
+            .transaction()
+            .context("starting CISA KEV metadata migration")?;
+        transaction
+            .execute_batch(
+                "ALTER TABLE kev_entries ADD COLUMN cwes_json TEXT NOT NULL DEFAULT '[]';
+                 ALTER TABLE kev_entries ADD COLUMN forensic_triage TEXT;
+                 ALTER TABLE kev_entry_history ADD COLUMN cwes_json TEXT NOT NULL DEFAULT '[]';
+                 ALTER TABLE kev_entry_history ADD COLUMN forensic_triage TEXT;
+                 INSERT INTO schema_migrations(version) VALUES(6);",
+            )
+            .context("applying CISA KEV metadata migration")?;
+        transaction
+            .commit()
+            .context("committing CISA KEV metadata migration")?;
     }
     Ok(())
 }
@@ -616,25 +641,28 @@ pub fn import_kev_snapshot_with_sync(
         .context("starting CISA KEV import transaction")?;
     transaction.execute("UPDATE kev_entries SET active=0", [])?;
     for entry in entries {
+        let cwes_json = serde_json::to_string(&entry.cwes)?;
         transaction.execute(
-            "INSERT INTO kev_entries(cve_id,vendor_project,product,vulnerability_name,date_added,short_description,required_action,due_date,known_ransomware_campaign_use,notes,catalog_version,date_released,active)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,1)
+            "INSERT INTO kev_entries(cve_id,vendor_project,product,vulnerability_name,date_added,short_description,required_action,due_date,known_ransomware_campaign_use,notes,cwes_json,forensic_triage,catalog_version,date_released,active)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,1)
              ON CONFLICT(cve_id) DO UPDATE SET vendor_project=excluded.vendor_project,product=excluded.product,
              vulnerability_name=excluded.vulnerability_name,date_added=excluded.date_added,short_description=excluded.short_description,
              required_action=excluded.required_action,due_date=excluded.due_date,known_ransomware_campaign_use=excluded.known_ransomware_campaign_use,
-             notes=excluded.notes,catalog_version=excluded.catalog_version,date_released=excluded.date_released,active=1",
+             notes=excluded.notes,cwes_json=excluded.cwes_json,forensic_triage=excluded.forensic_triage,
+             catalog_version=excluded.catalog_version,date_released=excluded.date_released,active=1",
             params![entry.cve_id,entry.vendor_project,entry.product,entry.vulnerability_name,entry.date_added,entry.short_description,
-                entry.required_action,entry.due_date,entry.known_ransomware_campaign_use,entry.notes,catalog_version,date_released],
+                entry.required_action,entry.due_date,entry.known_ransomware_campaign_use,entry.notes,cwes_json,entry.forensic_triage,catalog_version,date_released],
         )?;
         transaction.execute(
-            "INSERT INTO kev_entry_history(cve_id,catalog_version,vendor_project,product,vulnerability_name,date_added,short_description,required_action,due_date,known_ransomware_campaign_use,notes,date_released)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+            "INSERT INTO kev_entry_history(cve_id,catalog_version,vendor_project,product,vulnerability_name,date_added,short_description,required_action,due_date,known_ransomware_campaign_use,notes,cwes_json,forensic_triage,date_released)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
              ON CONFLICT(cve_id,catalog_version) DO UPDATE SET vendor_project=excluded.vendor_project,product=excluded.product,
              vulnerability_name=excluded.vulnerability_name,date_added=excluded.date_added,short_description=excluded.short_description,
              required_action=excluded.required_action,due_date=excluded.due_date,known_ransomware_campaign_use=excluded.known_ransomware_campaign_use,
-             notes=excluded.notes,date_released=excluded.date_released",
+             notes=excluded.notes,cwes_json=excluded.cwes_json,forensic_triage=excluded.forensic_triage,
+             date_released=excluded.date_released",
             params![entry.cve_id,catalog_version,entry.vendor_project,entry.product,entry.vulnerability_name,entry.date_added,entry.short_description,
-                entry.required_action,entry.due_date,entry.known_ransomware_campaign_use,entry.notes,date_released],
+                entry.required_action,entry.due_date,entry.known_ransomware_campaign_use,entry.notes,cwes_json,entry.forensic_triage,date_released],
         )?;
         let summary = format!("{}: {}", entry.vulnerability_name, entry.short_description);
         upsert_cve(
@@ -702,11 +730,19 @@ pub fn record_source_not_modified(
 pub fn search_kev(connection: &Connection, query: &str) -> Result<Vec<KevEntry>> {
     let pattern = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
     let mut statement = connection.prepare(
-        "SELECT cve_id,vendor_project,product,vulnerability_name,date_added,short_description,required_action,due_date,known_ransomware_campaign_use,notes
-         FROM kev_entries WHERE active=1 AND (cve_id LIKE ?1 ESCAPE '\\' OR vendor_project LIKE ?1 ESCAPE '\\' OR product LIKE ?1 ESCAPE '\\' OR vulnerability_name LIKE ?1 ESCAPE '\\' OR short_description LIKE ?1 ESCAPE '\\')
+        "SELECT cve_id,vendor_project,product,vulnerability_name,date_added,short_description,required_action,due_date,known_ransomware_campaign_use,notes,cwes_json,forensic_triage
+         FROM kev_entries WHERE active=1 AND (cve_id LIKE ?1 ESCAPE '\\' OR vendor_project LIKE ?1 ESCAPE '\\' OR product LIKE ?1 ESCAPE '\\' OR vulnerability_name LIKE ?1 ESCAPE '\\' OR short_description LIKE ?1 ESCAPE '\\' OR cwes_json LIKE ?1 ESCAPE '\\' OR COALESCE(forensic_triage,'') LIKE ?1 ESCAPE '\\')
          ORDER BY date_added DESC,cve_id ASC LIMIT 200",
     )?;
     let rows = statement.query_map([pattern], |row| {
+        let cwes_json: String = row.get(10)?;
+        let cwes = serde_json::from_str(&cwes_json).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                10,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
         Ok(KevEntry {
             cve_id: row.get(0)?,
             vendor_project: row.get(1)?,
@@ -718,6 +754,8 @@ pub fn search_kev(connection: &Connection, query: &str) -> Result<Vec<KevEntry>>
             due_date: row.get(7)?,
             known_ransomware_campaign_use: row.get(8)?,
             notes: row.get(9)?,
+            cwes,
+            forensic_triage: row.get(11)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -986,6 +1024,65 @@ mod tests {
     }
 
     #[test]
+    fn kev_metadata_migration_preserves_v5_entries_and_history() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE schema_migrations(
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+             );
+             INSERT INTO schema_migrations(version) VALUES(1),(2),(3),(4),(5);
+             CREATE TABLE kev_entries(
+                cve_id TEXT PRIMARY KEY, vendor_project TEXT NOT NULL, product TEXT NOT NULL,
+                vulnerability_name TEXT NOT NULL, date_added TEXT NOT NULL, short_description TEXT NOT NULL,
+                required_action TEXT NOT NULL, due_date TEXT, known_ransomware_campaign_use TEXT, notes TEXT,
+                catalog_version TEXT NOT NULL, date_released TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1))
+             );
+             CREATE TABLE kev_entry_history(
+                cve_id TEXT NOT NULL, catalog_version TEXT NOT NULL, vendor_project TEXT NOT NULL,
+                product TEXT NOT NULL, vulnerability_name TEXT NOT NULL, date_added TEXT NOT NULL,
+                short_description TEXT NOT NULL, required_action TEXT NOT NULL, due_date TEXT,
+                known_ransomware_campaign_use TEXT, notes TEXT, date_released TEXT NOT NULL,
+                PRIMARY KEY(cve_id,catalog_version)
+             );
+             INSERT INTO kev_entries(cve_id,vendor_project,product,vulnerability_name,date_added,short_description,
+                required_action,due_date,known_ransomware_campaign_use,notes,catalog_version,date_released,active)
+             VALUES('CVE-2024-1234','Legacy vendor','Legacy product','Legacy finding','2024-01-01',
+                'Preserved active entry','Update software','2024-06-01',NULL,'keep these notes','v5','2024-01-02T00:00:00Z',1);
+             INSERT INTO kev_entry_history(cve_id,catalog_version,vendor_project,product,vulnerability_name,date_added,
+                short_description,required_action,due_date,known_ransomware_campaign_use,notes,date_released)
+             VALUES('CVE-2024-1234','v5','Legacy vendor','Legacy product','Legacy finding','2024-01-01',
+                'Preserved history entry','Update software','2024-06-01',NULL,'keep these notes','2024-01-02T00:00:00Z');",
+        )
+        .unwrap();
+
+        migrate(&mut db).unwrap();
+
+        let active = search_kev(&db, "CVE-2024-1234").unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].notes.as_deref(), Some("keep these notes"));
+        assert!(active[0].cwes.is_empty());
+        assert_eq!(active[0].forensic_triage, None);
+        let history: (String, Option<String>, String) = db
+            .query_row(
+                "SELECT cwes_json,forensic_triage,notes FROM kev_entry_history WHERE cve_id='CVE-2024-1234' AND catalog_version='v5'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(history.0, "[]");
+        assert_eq!(history.1, None);
+        assert_eq!(history.2, "keep these notes");
+        let version: i64 = db
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 6);
+    }
+
+    #[test]
     fn asset_inventory_migration_preserves_v4_data_and_does_not_promote_legacy_flags() {
         let mut db = Connection::open_in_memory().unwrap();
         db.pragma_update(None, "foreign_keys", "ON").unwrap();
@@ -993,7 +1090,11 @@ mod tests {
         db.execute_batch(
             "DROP TABLE asset_authorizations;
              DROP TABLE assets;
-             DELETE FROM schema_migrations WHERE version=5;",
+             ALTER TABLE kev_entries DROP COLUMN forensic_triage;
+             ALTER TABLE kev_entries DROP COLUMN cwes_json;
+             ALTER TABLE kev_entry_history DROP COLUMN forensic_triage;
+             ALTER TABLE kev_entry_history DROP COLUMN cwes_json;
+             DELETE FROM schema_migrations WHERE version IN (5,6);",
         )
         .unwrap();
 

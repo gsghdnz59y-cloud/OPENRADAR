@@ -7,6 +7,7 @@ This file records incremental repository changes. An `Unreleased` entry is not a
 ### Added
 
 - Resumable online NVD CVE synchronization and conditional CISA KEV snapshot synchronization, with local caching, provenance, retries, source status, scheduling controls, and additive SQLite migration.
+- Additive SQLite v6 migration preserving optional CISA CWE codes and forensic-triage metadata in both active KEV entries and catalog history, with malformed-refresh rollback coverage.
 - A local asset registry for exact IP addresses and ASCII DNS names, requested device categories, operator-recorded identification confidence and basis, and asset status counts.
 - Separate, expiring and revocable authorization assertions tied to each exact registered asset, plus a local eligibility preview and authorization history.
 - A security disclosure policy and a Bitcoin donation-address QR that encodes the user-provided address exactly.

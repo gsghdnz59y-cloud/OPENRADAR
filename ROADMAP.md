@@ -9,13 +9,13 @@ This list separates implemented work from future capabilities. Prioritize correc
 - [x] Offline NVD JSON import and local CVE search
 - [x] Offline CISA KEV snapshot import, atomic activation, entry history, and active-catalog search
 - [x] Integrity check, backup, CLI status, install/uninstall, CI
-- [x] Additive schema v4 source provenance/synchronization and v5 asset/authorization migrations, preserving existing data
-- [x] Online CISA KEV sync with bounded download, conditional requests, validation, atomic activation, and mock-server failure tests
+- [x] Additive schema v4–v6 source provenance/synchronization, asset/authorization, and CISA metadata migrations, preserving existing data
+- [x] Online CISA KEV sync with bounded download, conditional requests, CWE/forensic-triage preservation in active/history rows, atomic activation, and malformed-refresh preservation tests
 - [x] Online NVD CVE API bootstrap/page resume/delta sync with bounded responses, conservative pacing, retries, provenance, and transactional checkpoints
 - [x] Source status, error persistence, pause/resume, configurable intervals, and foreground watcher
 - [x] Local mock-server tests for conditional requests, rollback, retries, duplicate/update behavior, and failed-page cursor safety
 - [x] Local exact-target asset registry for requested device categories, operator-recorded identification confidence, expiring/revocable authorization assertions, and fail-closed eligibility preview
-- [x] v4-to-v5 migration fixture preserving allocation, observation, CVE, and sync state without promoting legacy observation flags to authorization grants
+- [x] Migration fixtures preserving v4 allocation/observation/CVE/sync state and v5 KEV active/history entries without promoting legacy observation flags to authorization grants
 - [x] Add responsible-disclosure policy, incremental changelog, and checksum-validated donation address QR
 
 ## Next

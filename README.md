@@ -11,11 +11,11 @@ OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 an
 ## Implemented today
 
 - Rust CLI with `sync run`, `sync status`, `sync pause`, `sync resume`, `sync set-interval`, and `sync watch`, alongside local lookup/import and backup commands.
-- Additive SQLite v5 migrations for per-source synchronization state and an exact-target asset inventory with expiring/revocable authorization assertions; existing workspace and v4 sync data are preserved.
+- Additive SQLite v4–v6 migrations for per-source synchronization state, an exact-target asset inventory with expiring/revocable authorization assertions, and CISA KEV metadata; existing workspace records are preserved.
 - IPv4/IPv6 range parsing for RIR delegated extended files, optional country filter (defaults to Iraq, `IQ`), and exact local IP-in-allocation lookups.
 - Local asset registration for the requested device categories, operator-recorded identification confidence, target canonicalization without DNS resolution, and eligibility preview limited to the exact registered IP/DNS target with a current, unrevoked, unexpired authorization assertion.
 - NVD 2.0/legacy local imports plus online NVD CVE API bootstrap, persisted page checkpoints, last-modified delta windows with overlap, safe upserts, source links, and conservative request pacing. `NVD_API_KEY` is optional; it is read only from the process environment.
-- Online CISA KEV snapshot retrieval with ETag/Last-Modified conditional requests, bounded response size, validation, atomic activation, version/date metadata, record provenance, and per-entry catalog history; local file import remains available as a fallback.
+- Online CISA KEV snapshot retrieval with ETag/Last-Modified conditional requests, bounded response size, validation, atomic activation, version/date metadata, record provenance, per-entry history, and preservation of optional CWE and forensic-triage fields; local file import remains available as an optional offline recovery path.
 - Bounded retries for transient network/server/rate-limit failures, honoring numeric and HTTP-date `Retry-After` values without shortening provider-specified delays; saved error status, configurable intervals, and a foreground schedule watcher with persisted pause/resume state.
 - Backup command using SQLite `VACUUM INTO`; it refuses to overwrite an existing backup.
 - Optional tool presence/version checks. Detected tools are never launched to scan targets.
@@ -169,7 +169,7 @@ openradar kev-search CVE-2021-44228
 openradar kev-search "Microsoft"
 ```
 
-The importer validates the catalog envelope, declared entry count, required text fields, date formats, optional field types, unique CVE identifiers, and identifier syntax before changing the database. It activates a complete snapshot and updates sync metadata in one SQLite transaction; a failed parse or transaction leaves the previous active catalog intact. `kev-search` searches only the active cached snapshot. KEV is exploitation-status reference data—not proof that any local asset is affected. The tool does not independently validate the publisher's full JSON Schema.
+The importer validates the catalog envelope, declared entry count, required text fields, date formats, optional field types, unique CVE identifiers, identifier syntax, and the optional CWE array format before changing the database. It preserves optional `forensicTriage` strings and CWE codes in active and catalog-history rows. Schema v6 adds these columns without deleting older records; legacy entries receive an empty CWE array and no triage value. It activates a complete snapshot and updates sync metadata in one SQLite transaction; a failed parse or transaction leaves the previous active catalog intact. `kev-search` searches only the active cached snapshot. KEV is exploitation-status reference data—not proof that any local asset is affected. The tool does not independently validate the publisher's complete JSON Schema.
 
 ## Data locations
 

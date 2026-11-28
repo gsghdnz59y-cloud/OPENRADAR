@@ -948,7 +948,7 @@ mod tests {
             );
         }
         format!(
-            r#"{{"catalogVersion":"{version}","dateReleased":"2026-11-27T12:00:00Z","count":1,"vulnerabilities":[{{"cveID":"CVE-2099-10000","vendorProject":"Test-only synthetic fixture","product":"Fixture","vulnerabilityName":"Fixture","dateAdded":"2026-11-27","shortDescription":"Test fixture only","requiredAction":"No action; test data only","dueDate":"2026-12-01"}}]}}"#
+            r#"{{"catalogVersion":"{version}","dateReleased":"2026-11-27T12:00:00Z","count":1,"vulnerabilities":[{{"cveID":"CVE-2099-10000","vendorProject":"Test-only synthetic fixture","product":"Fixture","vulnerabilityName":"Fixture","dateAdded":"2026-11-27","shortDescription":"Test fixture only","requiredAction":"No action; test data only","dueDate":"2026-12-01","cwes":["CWE-79"],"forensicTriage":"Yes"}}]}}"#
         )
     }
 
@@ -980,6 +980,20 @@ mod tests {
         );
         assert_eq!(first.status, "ok");
         assert_eq!(database::counts(&db).unwrap().active_kev_entries, 1);
+        let active = database::search_kev(&db, "CVE-2099-10000").unwrap();
+        assert_eq!(active[0].cwes, vec!["CWE-79"]);
+        assert_eq!(active[0].forensic_triage.as_deref(), Some("Yes"));
+        assert_eq!(database::search_kev(&db, "CWE-79").unwrap().len(), 1);
+        assert_eq!(database::search_kev(&db, "Yes").unwrap().len(), 1);
+        let history: (String, Option<String>) = db
+            .query_row(
+                "SELECT cwes_json,forensic_triage FROM kev_entry_history WHERE cve_id='CVE-2099-10000' AND catalog_version='test-v1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(history.0, "[\"CWE-79\"]");
+        assert_eq!(history.1.as_deref(), Some("Yes"));
         let second = run_source(
             &mut db,
             "cisa-kev",
@@ -1019,6 +1033,9 @@ mod tests {
         );
         assert_eq!(failed.status, "failed");
         assert_eq!(database::counts(&db).unwrap().active_kev_entries, 1);
+        let active = database::search_kev(&db, "CVE-2099-10000").unwrap();
+        assert_eq!(active[0].cwes, vec!["CWE-79"]);
+        assert_eq!(active[0].forensic_triage.as_deref(), Some("Yes"));
         let cisa = database::source_sync_states(&db)
             .unwrap()
             .into_iter()
