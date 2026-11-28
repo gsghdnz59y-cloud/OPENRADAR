@@ -3,7 +3,7 @@ use crate::{
     asset::{self, AssetCategory, AuthorizationBasis, CanonicalTarget, IdentificationConfidence},
 };
 use anyhow::{bail, Context, Result};
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::{collections::BTreeMap, net::IpAddr, path::Path, time::Duration};
@@ -429,6 +429,38 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         transaction
             .commit()
             .context("committing RIPE IQ allocation history migration")?;
+    }
+
+    let version: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    if version < 9 {
+        let transaction = connection
+            .transaction()
+            .context("starting on-demand EPSS cache migration")?;
+        transaction
+            .execute_batch(
+                "CREATE TABLE epss_scores(
+                    cve_id TEXT NOT NULL,
+                    score_date TEXT NOT NULL,
+                    score REAL NOT NULL CHECK(score>=0.0 AND score<=1.0),
+                    percentile REAL NOT NULL CHECK(percentile>=0.0 AND percentile<=1.0),
+                    source_id TEXT NOT NULL CHECK(source_id='first-epss'),
+                    source_url TEXT NOT NULL,
+                    retrieved_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                    PRIMARY KEY(cve_id,score_date)
+                 );
+                 CREATE INDEX idx_epss_scores_date ON epss_scores(cve_id,score_date DESC);
+                 INSERT OR IGNORE INTO source_sync_state(source_id,enabled,interval_seconds,phase)
+                    VALUES('first-epss',0,1,'lookup');
+                 INSERT INTO schema_migrations(version) VALUES(9);",
+            )
+            .context("applying on-demand EPSS cache migration")?;
+        transaction
+            .commit()
+            .context("committing on-demand EPSS cache migration")?;
     }
     Ok(())
 }
@@ -1266,6 +1298,82 @@ pub fn get_cve(connection: &Connection, id: &str) -> Result<Option<CveRecord>> {
     })).optional().context("looking up CVE")
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct EpssScore {
+    pub cve_id: String,
+    pub score: f64,
+    pub percentile: f64,
+    pub score_date: String,
+    pub source_id: String,
+    pub attribution: String,
+    pub source_url: String,
+    pub retrieved_at: String,
+}
+
+pub fn latest_epss_score(connection: &Connection, cve_id: &str) -> Result<Option<EpssScore>> {
+    connection
+        .query_row(
+            "SELECT cve_id,score,percentile,score_date,source_id,source_url,retrieved_at
+             FROM epss_scores WHERE upper(cve_id)=upper(?1)
+             ORDER BY score_date DESC LIMIT 1",
+            [cve_id],
+            |row| {
+                let source_id: String = row.get(4)?;
+                Ok(EpssScore {
+                    cve_id: row.get(0)?,
+                    score: row.get(1)?,
+                    percentile: row.get(2)?,
+                    score_date: row.get(3)?,
+                    attribution: "FIRST EPSS".to_string(),
+                    source_id,
+                    source_url: row.get(5)?,
+                    retrieved_at: row.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .context("looking up cached EPSS score")
+}
+
+pub fn fresh_epss_score(
+    connection: &Connection,
+    cve_id: &str,
+    max_age: Duration,
+) -> Result<Option<EpssScore>> {
+    let Some(score) = latest_epss_score(connection, cve_id)? else {
+        return Ok(None);
+    };
+    let retrieved_at = DateTime::parse_from_rfc3339(&score.retrieved_at)
+        .with_context(|| format!("invalid cached EPSS retrieval time: {}", score.retrieved_at))?
+        .with_timezone(&Utc);
+    let age = Utc::now().signed_duration_since(retrieved_at);
+    let max_age = ChronoDuration::from_std(max_age).context("EPSS cache lifetime is too large")?;
+    if age < ChronoDuration::zero() || age > max_age {
+        return Ok(None);
+    }
+    Ok(Some(score))
+}
+
+pub fn store_epss_score(
+    connection: &Connection,
+    cve_id: &str,
+    score: f64,
+    percentile: f64,
+    score_date: &str,
+    source_url: &str,
+) -> Result<EpssScore> {
+    connection.execute(
+        "INSERT INTO epss_scores(cve_id,score,percentile,score_date,source_id,source_url)
+         VALUES(?1,?2,?3,?4,'first-epss',?5)
+         ON CONFLICT(cve_id,score_date) DO UPDATE SET
+            score=excluded.score,percentile=excluded.percentile,
+            source_id=excluded.source_id,source_url=excluded.source_url,
+            retrieved_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+        params![cve_id, score, percentile, score_date, source_url],
+    )?;
+    latest_epss_score(connection, cve_id)?.context("EPSS score disappeared after cache update")
+}
+
 pub fn source_sync_states(connection: &Connection) -> Result<Vec<SourceSyncState>> {
     let mut statement = connection.prepare(
         "SELECT source_id,enabled,interval_seconds,phase,cursor,total,items_synced,
@@ -1595,7 +1703,15 @@ mod tests {
         assert_eq!(record.source, "legacy test source");
         assert_eq!(record.source_id, "unknown");
         assert_eq!(counts(&db).unwrap().vulnerabilities, 1);
-        assert_eq!(source_sync_states(&db).unwrap().len(), 3);
+        let states = source_sync_states(&db).unwrap();
+        assert_eq!(states.len(), 4);
+        assert!(
+            !states
+                .iter()
+                .find(|state| state.source_id == "first-epss")
+                .unwrap()
+                .enabled
+        );
         assert_eq!(integrity_check(&db).unwrap(), "ok");
     }
 
@@ -1660,7 +1776,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         let nvd_enabled: i64 = db
             .query_row(
                 "SELECT enabled FROM source_sync_state WHERE source_id='nvd'",
@@ -1679,15 +1795,16 @@ mod tests {
         db.execute_batch(
             "DROP TABLE asset_authorizations;
              DROP TABLE assets;
+             DROP TABLE epss_scores;
              DROP TABLE rir_iq_allocation_changes;
              DROP TABLE rir_iq_snapshot_allocations;
              DROP TABLE rir_iq_snapshots;
-             DELETE FROM source_sync_state WHERE source_id='rir-iq';
+             DELETE FROM source_sync_state WHERE source_id IN ('rir-iq','first-epss');
              ALTER TABLE kev_entries DROP COLUMN forensic_triage;
              ALTER TABLE kev_entries DROP COLUMN cwes_json;
              ALTER TABLE kev_entry_history DROP COLUMN forensic_triage;
              ALTER TABLE kev_entry_history DROP COLUMN cwes_json;
-             DELETE FROM schema_migrations WHERE version IN (5,6,7,8);",
+             DELETE FROM schema_migrations WHERE version IN (5,6,7,8,9);",
         )
         .unwrap();
 
@@ -1783,7 +1900,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         let ripe_state = source_sync_states(&db)
             .unwrap()
             .into_iter()
@@ -1791,6 +1908,13 @@ mod tests {
             .unwrap();
         assert!(ripe_state.enabled);
         assert_eq!(ripe_state.interval_seconds, 86_400);
+        let epss_state = source_sync_states(&db)
+            .unwrap()
+            .into_iter()
+            .find(|state| state.source_id == "first-epss")
+            .unwrap();
+        assert!(!epss_state.enabled);
+        assert_eq!(epss_state.phase, "lookup");
         assert_eq!(integrity_check(&db).unwrap(), "ok");
     }
 

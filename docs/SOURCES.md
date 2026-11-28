@@ -1,6 +1,6 @@
 # External data sources
 
-**Verified 2026-11-28.** Online synchronization is implemented for the official NVD CVE API, CISA KEV JSON snapshot, and the RIPE NCC Iraq-filtered delegated-statistics snapshot. Other sources below are research findings, not implemented integrations. A public URL or successful anonymous request is not evidence of unlimited access or permission to redistribute data. See [the implementation assessment](research/09-online-source-sync-assessment.md).
+**Verified 2026-11-28.** Online synchronization is implemented for the official NVD CVE API, CISA KEV JSON snapshot, and RIPE NCC Iraq-filtered delegated-statistics snapshot. FIRST EPSS supports an on-demand exact-CVE lookup with a local 24-hour cache; it is not a bulk integration and is disabled in the watcher. Other sources below are research findings, not implemented integrations. A public URL or successful anonymous request is not evidence of unlimited access or permission to redistribute data. See [the implementation assessment](research/09-online-source-sync-assessment.md).
 
 ## Recommended integration order
 
@@ -20,9 +20,9 @@ CISA publishes public JSON and CSV snapshots and a JSON Schema. Its KEV-specific
 
 GitHub provides a public OSV-JSON repository mirror and a REST API. The repository declares CC BY 4.0; preserve attribution and indicate modifications when redistributing. The general unauthenticated REST limit is 60 requests per hour per IP, with secondary throttles possible; no database-wide update schedule or freshness SLA was identified. Use the public repository for offline snapshots and the REST API sparingly for incremental lookup. Expect schema/layout changes. [Advisory database](https://github.com/github/advisory-database), [REST API](https://docs.github.com/en/rest/security-advisories/global-advisories), [GitHub terms](https://docs.github.com/en/github/site-policy/github-terms-for-additional-products-and-features).
 
-### FIRST EPSS — optional; resolve redistribution rights
+### FIRST EPSS — exact-CVE lookup implemented; bulk/redistribution deferred
 
-FIRST publishes daily gzip-compressed CSV score snapshots and a public query API. Its general unauthenticated API limit is 1,000 requests per minute; that is not an EPSS-specific or CSV quota. FIRST asks products to attribute EPSS, but the reviewed pages did not identify a data license or clearly grant redistribution rights; the linked repository metadata had no declared license. Prefer local dated CSV snapshots over bulk API calls, but do not bundle/redistribute scores until reuse terms are clarified. [EPSS data](https://www.first.org/epss/data), [FAQ](https://www.first.org/epss/faq), [API policy](https://api.first.org/).
+The application requests exactly one validated CVE through the official `cve` query filter, caps responses at 256 KiB and retries at three attempts, serializes access with a per-source lease and one-second spacing, and caches a validated result locally for 24 hours with source URL and retrieval time. FIRST documents the API for individual/small-batch lookups rather than bulk synchronization. Its general unauthenticated API limit is 1,000 requests per minute; that is not an EPSS-specific quota. The source remains disabled in the foreground watcher. FIRST asks products to attribute EPSS, but the reviewed pages did not identify a data license or clearly grant redistribution rights; the linked repository metadata had no declared license. No bulk import or redistribution is implemented pending rights clarification. [EPSS data](https://www.first.org/epss/data), [API reference](https://api.first.org/epss/), [FAQ](https://www.first.org/epss/faq), [API policy](https://api.first.org/).
 
 ### OSV.dev — defer aggregate redistribution pending license review
 

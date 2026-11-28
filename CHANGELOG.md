@@ -11,6 +11,7 @@ This file records incremental repository changes. An `Unreleased` entry is not a
 - Exact-CVE NVD lookup through `cveIds`, caching only the requested record; default sync now targets CISA KEV, and additive SQLite v7 disables unattended NVD corpus synchronization by default while preserving explicit manual sync.
 - Automatic Iraq allocation refresh from the official RIPE NCC delegated-statistics source, with conditional retrieval, published MD5 verification, whole-snapshot validation, and atomic activation of IQ-only records.
 - Additive SQLite v8 retains filtered RIPE IQ snapshots, per-snapshot allocation changes, current IP lookup provenance, and a 24-hour scheduled refresh interval; local RIR file import remains an offline fallback.
+- Exact-CVE FIRST EPSS lookup with strict response/value/date validation, a 24-hour local cache, source provenance/attribution, conservative request pacing, and bounded retries; additive SQLite v9 keeps this source disabled in the watcher.
 - A local asset registry for exact IP addresses and ASCII DNS names, requested device categories, operator-recorded identification confidence and basis, and asset status counts.
 - Separate, expiring and revocable authorization assertions tied to each exact registered asset, plus a local eligibility preview and authorization history.
 - A security disclosure policy and a Bitcoin donation-address QR that encodes the user-provided address exactly.
@@ -20,4 +21,5 @@ This file records incremental repository changes. An `Unreleased` entry is not a
 - Asset registration, authorization, eligibility, inventory search, and status are local-only; they do not resolve DNS or contact targets.
 - A grant, evidence reference, or `operator-confirmed` label is an operator assertion, not independent proof.
 - RIPE IQ denotes the allocation holder's registered country, not IP geolocation or active-host presence; the opaque holder ID is not treated as stable organization identity.
+- EPSS is a 30-day probability estimate, not severity, confirmed exploitation, or an asset-specific vulnerability finding; bulk acquisition and redistribution remain out of scope pending rights clarification.
 - Active assessment/scanning, assessment history, device fingerprinting, the dashboard, and other intelligence providers remain unimplemented.

@@ -9,10 +9,11 @@ This list separates implemented work from future capabilities. Prioritize correc
 - [x] Offline NVD JSON import and local CVE search
 - [x] Offline CISA KEV snapshot import, atomic activation, entry history, and active-catalog search
 - [x] Integrity check, backup, CLI status, install/uninstall, CI
-- [x] Additive schema v4–v8 source provenance/synchronization, asset/authorization, CISA metadata, NVD corpus opt-out, and RIPE IQ snapshot history migrations, preserving existing data
+- [x] Additive schema v4–v9 source provenance/synchronization, asset/authorization, CISA metadata, NVD corpus opt-out, RIPE IQ snapshot history, and local EPSS cache migrations, preserving existing data
 - [x] Online CISA KEV sync with bounded download, conditional requests, CWE/forensic-triage preservation in active/history rows, atomic activation, and malformed-refresh preservation tests
 - [x] Online NVD CVE API bootstrap/page resume/delta sync with bounded responses, conservative pacing, retries, provenance, and transactional checkpoints
 - [x] Exact-CVE NVD API lookup with bounded single-record caching; default sync is CISA-only and unattended NVD corpus sync is disabled
+- [x] Exact-CVE FIRST EPSS API lookup with response validation, conservative pacing, bounded retries, provenance/attribution, 24-hour local cache, and watcher opt-out
 - [x] Automatic RIPE NCC IQ delegated-statistics refresh with published MD5 verification, conditional requests, full-snapshot validation, atomic IQ-only activation, snapshot history, current IP provenance, and added/removed/changed diffs
 - [x] Source status, error persistence, pause/resume, configurable intervals, and foreground watcher
 - [x] Local mock-server tests for conditional requests, rollback, retries, duplicate/update behavior, and failed-page cursor safety
@@ -24,8 +25,8 @@ This list separates implemented work from future capabilities. Prioritize correc
 
 - [ ] Test builds on native Arch Linux ARM64 and ordinary Arch Linux x86_64; publish actual test matrix
 - [ ] Add service-manager packaging or another durable schedule option; current watcher runs only while foreground process is alive
-- [ ] Add source adapters one at a time (CVE List V5, OSV, GitHub Advisories, EPSS, official advisories) only after rights, schema, and coverage review
-- [ ] Add EPSS and product/affected-version/exploit indicators with record-level provenance, plus filters for vendor, product, CVSS, KEV, and EPSS
+- [ ] Add source adapters one at a time (CVE List V5, OSV, GitHub Advisories, official advisories) only after rights, schema, and coverage review; do not add EPSS bulk ingestion until reuse rights are clarified
+- [ ] Add product/affected-version matching and multi-source exploit indicators with record-level provenance, plus filters for vendor, product, CVSS, KEV, and EPSS
 - [ ] Expand official RIR allocation coverage to additional RIRs; the RIPE NCC Iraq (`IQ`) adapter is implemented with a daily watcher interval
 - [ ] Add model/vendor/OS/service fingerprints and evidence-aware device identification; clearly distinguish measured confirmation from inferred guesses
 - [ ] Add responsive TUI/dashboard with truthful statistics, natural-language request-to-plan review, operation progress, and cancellation

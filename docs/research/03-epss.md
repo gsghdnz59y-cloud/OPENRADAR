@@ -1,6 +1,6 @@
 # FIRST EPSS (`epss`)
 
-**Verified:** 2026-11-27. **Recommendation:** Integrate as a local/bulk import source, with attribution; do not redistribute the dataset until reuse rights are clarified.
+**Verified:** 2026-11-28. **Recommendation:** Use only the official exact-CVE/small-batch API for on-demand enrichment; do not bulk-sync or redistribute the dataset until reuse rights are clarified.
 
 ## Findings
 
@@ -8,7 +8,7 @@ FIRST describes EPSS as a daily 0–1 estimate of the probability a published CV
 
 **Access, endpoint, format, and authentication.** The stable current-file URL is `https://epss.empiricalsecurity.com/epss_scores-current.csv.gz`. FIRST documents it as a redirecting gzip-compressed CSV with `cve`, `epss`, and `percentile` columns. [1] On 2026-11-27, following the redirect returned a gzip file (2,866,690 bytes compressed) containing a leading model/date comment, then the three-column CSV header and rows; this snapshot was dated 2026-11-26. The importer must tolerate the optional `#model_version:...,score_date:...` comment before the header. [1]
 
-The documented lookup endpoint is `https://api.first.org/data/v1/epss`; `https://api.first.org/epss/` is its method reference. EPSS API responses are JSON by default and include a data array with CVE, score, percentile, and date. FIRST API documentation says its API does not support authentication; a live EPSS query on 2026-11-27 returned HTTP-success JSON without credentials. The EPSS API has filtering, historical-date and 30-day time-series query modes, but is explicitly not intended for bulk acquisition. [2] [3]
+The documented lookup endpoint is `https://api.first.org/data/v1/epss`; `https://api.first.org/epss/` is its method reference. The exact `cve` query parameter filters by CVE identifier; JSON results contain a `data` array with CVE, score (`epss`), percentile, and date. On 2026-11-28, a live anonymous exact lookup for `CVE-2021-44228` returned HTTP 200, `total: 1`, `data[0].cve`, string-valued `epss`/`percentile`, and `date: "2026-11-27"`. The API method is marked beta. FIRST API documentation says its API does not support authentication. The EPSS API has filtering, historical-date and 30-day time-series query modes, but FIRST explicitly intends it for one CVE or a small batch, not bulk acquisition or maintaining a synchronized copy. [1] [2] [3]
 
 **Rate limits.** FIRST’s general API documentation publishes a limit of 1,000 requests per minute for public unauthenticated endpoints, and warns abusive behavior may be temporarily blocked. This is a general API policy, not a separate EPSS-specific quota. No separate CSV-download quota or rate limit is documented on the EPSS data page. [3] Do not treat public access as unlimited.
 

@@ -79,6 +79,8 @@ enum Command {
     KevSearch { query: String },
     /// Look up exactly one CVE through NVD and cache only its response.
     CveLookup { cve_id: String },
+    /// Look up one CVE's FIRST EPSS probability and percentile; results are cached locally for 24 hours.
+    EpssLookup { cve_id: String },
     /// Create a consistent SQLite snapshot; output must not already exist.
     Backup { output: PathBuf },
 }
@@ -506,6 +508,13 @@ fn main() -> Result<()> {
                 None => println!("NVD has no matching record for {cve_id}."),
             }
         }
+        Command::EpssLookup { cve_id } => {
+            let cve_id = vulnerability::parse_cve_id(&cve_id)?;
+            match sync::lookup_epss_score(&mut connection, &cve_id)? {
+                Some(score) => json(&score)?,
+                None => println!("FIRST EPSS has no score for {cve_id}."),
+            }
+        }
         Command::Backup { output } => {
             if output.exists() {
                 bail!(
@@ -569,5 +578,14 @@ mod tests {
         assert!(matches!(source, SyncSource::RirIq));
         assert!(Cli::try_parse_from(["openradar", "rir", "history"]).is_ok());
         assert!(Cli::try_parse_from(["openradar", "rir", "changes", "1"]).is_ok());
+    }
+
+    #[test]
+    fn supports_exact_epss_lookup_command() {
+        let cli = Cli::try_parse_from(["openradar", "epss-lookup", "CVE-2021-44228"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::EpssLookup { cve_id } if cve_id == "CVE-2021-44228"
+        ));
     }
 }

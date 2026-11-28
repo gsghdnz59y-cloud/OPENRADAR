@@ -1,6 +1,6 @@
 use crate::{database, vulnerability};
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, SecondsFormat, Utc};
 use md5::{Digest, Md5};
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::header::{
@@ -16,12 +16,17 @@ pub const CISA_KEV_URL: &str =
     "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 pub const RIPE_IQ_URL: &str =
     "https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-extended-latest";
+pub const FIRST_EPSS_URL: &str = "https://api.first.org/data/v1/epss";
 const NVD_PAGE_SIZE: u64 = 2_000;
 const NVD_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const NVD_LOOKUP_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const CISA_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const RIPE_MAX_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
 const RIPE_CHECKSUM_MAX_RESPONSE_BYTES: usize = 1024;
+const EPSS_MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const EPSS_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const EPSS_REQUEST_SPACING: Duration = Duration::from_secs(1);
+const EPSS_MAX_RETRY_WAIT: Duration = Duration::from_secs(5);
 const MAX_ATTEMPTS: usize = 3;
 const WATCH_POLL_SECONDS: u64 = 30;
 const ERROR_RETRY_SECONDS: i64 = 300;
@@ -217,6 +222,234 @@ fn lookup_nvd_cve_under_lease(
     }
     database::upsert_cve(connection, &record)?;
     Ok(Some(record))
+}
+
+/// Look up one validated CVE ID in FIRST EPSS, using a 24-hour local cache.
+pub fn lookup_epss_score(
+    connection: &mut Connection,
+    cve_id: &str,
+) -> Result<Option<database::EpssScore>> {
+    lookup_epss_score_at(
+        connection,
+        FIRST_EPSS_URL,
+        cve_id,
+        EPSS_REQUEST_SPACING,
+        Duration::from_millis(500),
+    )
+}
+
+fn lookup_epss_score_at(
+    connection: &mut Connection,
+    url: &str,
+    cve_id: &str,
+    min_spacing: Duration,
+    retry_base: Duration,
+) -> Result<Option<database::EpssScore>> {
+    let cve_id = vulnerability::parse_cve_id(cve_id)?;
+    if let Some(cached) = database::fresh_epss_score(connection, &cve_id, EPSS_CACHE_TTL)? {
+        return Ok(Some(cached));
+    }
+    let lease_owner = try_acquire_source_lease(connection, "first-epss")?
+        .context("another FIRST EPSS request is active; retry the lookup shortly")?;
+    let result = lookup_epss_under_lease(
+        connection,
+        url,
+        &cve_id,
+        min_spacing,
+        retry_base,
+        &lease_owner,
+    );
+    let release = release_source_lease(connection, "first-epss", &lease_owner);
+    match (result, release) {
+        (Ok(score), Ok(())) => Ok(score),
+        (Err(error), Ok(())) => {
+            let message = format!("{error:#}");
+            match database::record_sync_error(connection, "first-epss", &message) {
+                Ok(()) => Err(error),
+                Err(state_error) => Err(error.context(format!(
+                    "also failed to record FIRST EPSS lookup error: {state_error}"
+                ))),
+            }
+        }
+        (Ok(_), Err(release_error)) => Err(release_error),
+        (Err(error), Err(release_error)) => Err(error.context(format!(
+            "also failed to release the FIRST EPSS lookup lease: {release_error}"
+        ))),
+    }
+}
+
+fn lookup_epss_under_lease(
+    connection: &Connection,
+    url: &str,
+    cve_id: &str,
+    min_spacing: Duration,
+    retry_base: Duration,
+    lease_owner: &str,
+) -> Result<Option<database::EpssScore>> {
+    let payload = first_epss_get(
+        connection,
+        url,
+        cve_id,
+        min_spacing,
+        retry_base,
+        lease_owner,
+    )?;
+    if payload.status != reqwest::StatusCode::OK {
+        bail!(
+            "FIRST EPSS API returned unexpected HTTP status {}",
+            payload.status
+        );
+    }
+    let document: Value =
+        serde_json::from_slice(&payload.body).context("parsing FIRST EPSS lookup JSON")?;
+    if document.get("status").and_then(Value::as_str) != Some("OK")
+        || document.get("status-code").and_then(Value::as_u64) != Some(200)
+    {
+        bail!("FIRST EPSS response has an invalid status envelope");
+    }
+    let total = document
+        .get("total")
+        .and_then(Value::as_u64)
+        .context("FIRST EPSS response is missing a valid total value")?;
+    let records = document
+        .get("data")
+        .and_then(Value::as_array)
+        .context("FIRST EPSS response is missing a data array")?;
+    if total == 0 {
+        if !records.is_empty() {
+            bail!("FIRST EPSS returned records while declaring total=0");
+        }
+        record_epss_lookup_success(connection, 0)?;
+        return Ok(None);
+    }
+    if total != 1 || records.len() != 1 {
+        bail!(
+            "exact FIRST EPSS lookup returned {total} total record(s) and {} row(s), expected one",
+            records.len()
+        );
+    }
+    let record = &records[0];
+    let returned_cve = record
+        .get("cve")
+        .and_then(Value::as_str)
+        .context("FIRST EPSS record is missing its CVE identifier")?;
+    if returned_cve != cve_id {
+        bail!("FIRST EPSS returned CVE {returned_cve} for exact lookup {cve_id}");
+    }
+    let score = parse_epss_probability(record.get("epss"), "epss")?;
+    let percentile = parse_epss_probability(record.get("percentile"), "percentile")?;
+    let score_date = record
+        .get("date")
+        .and_then(Value::as_str)
+        .context("FIRST EPSS record is missing its score date")?;
+    let parsed_date = NaiveDate::parse_from_str(score_date, "%Y-%m-%d")
+        .context("FIRST EPSS score date must use YYYY-MM-DD")?;
+    if parsed_date > Utc::now().date_naive() {
+        bail!("FIRST EPSS score date is in the future");
+    }
+    let source_url = format!("{}?cve={cve_id}", url.trim_end_matches('?'));
+    let cached = database::store_epss_score(
+        connection,
+        cve_id,
+        score,
+        percentile,
+        score_date,
+        &source_url,
+    )?;
+    record_epss_lookup_success(connection, 1)?;
+    Ok(Some(cached))
+}
+
+fn parse_epss_probability(value: Option<&Value>, field: &str) -> Result<f64> {
+    let text = value
+        .and_then(Value::as_str)
+        .with_context(|| format!("FIRST EPSS {field} value must be a decimal string"))?;
+    let parsed = text
+        .parse::<f64>()
+        .with_context(|| format!("FIRST EPSS {field} value is not a valid number"))?;
+    if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+        bail!("FIRST EPSS {field} value must be finite and within 0.0..=1.0");
+    }
+    Ok(parsed)
+}
+
+fn first_epss_get(
+    connection: &Connection,
+    url: &str,
+    cve_id: &str,
+    min_spacing: Duration,
+    retry_base: Duration,
+    lease_owner: &str,
+) -> Result<HttpPayload> {
+    let client = http_client_with_timeout(Duration::from_secs(6))?;
+    let query = [("cve".to_string(), cve_id.to_string())];
+    for attempt in 0..MAX_ATTEMPTS {
+        let state = database::source_sync_states(connection)?
+            .into_iter()
+            .find(|item| item.source_id == "first-epss")
+            .context("FIRST EPSS source state is missing; run database migration")?;
+        wait_for_epss_spacing(state.last_request_at.as_deref(), min_spacing)
+            .context("waiting for FIRST EPSS request spacing")?;
+        record_request_attempt(connection, "first-epss", lease_owner)?;
+        let request = client.get(url).query(&query);
+        match send_limited(request, EPSS_MAX_RESPONSE_BYTES) {
+            Ok(payload) if payload.status == reqwest::StatusCode::OK => return Ok(payload),
+            Ok(payload) => {
+                let retryable = payload.status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    || payload.status.is_server_error();
+                if !retryable || attempt + 1 >= MAX_ATTEMPTS {
+                    bail!(
+                        "GET FIRST EPSS failed after {} attempt(s): HTTP {}",
+                        attempt + 1,
+                        payload.status
+                    );
+                }
+                let delay = retry_delay(attempt, retry_base, payload.retry_after);
+                if delay > EPSS_MAX_RETRY_WAIT {
+                    bail!(
+                        "FIRST EPSS requested a retry delay of {}s, beyond the {}s safety limit; stopped without retrying",
+                        delay.as_secs(),
+                        EPSS_MAX_RETRY_WAIT.as_secs()
+                    );
+                }
+                thread::sleep(delay);
+            }
+            Err(error) => {
+                let retryable = error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|cause| cause.is_timeout() || cause.is_connect());
+                if !retryable || attempt + 1 >= MAX_ATTEMPTS {
+                    return Err(error).context(format!(
+                        "FIRST EPSS request failed after {} attempt(s)",
+                        attempt + 1
+                    ));
+                }
+                let delay = retry_delay(attempt, retry_base, None);
+                if delay > EPSS_MAX_RETRY_WAIT {
+                    bail!(
+                        "FIRST EPSS retry delay exceeds the {}s safety limit",
+                        EPSS_MAX_RETRY_WAIT.as_secs()
+                    );
+                }
+                thread::sleep(delay);
+            }
+        }
+    }
+    bail!("FIRST EPSS request failed after {MAX_ATTEMPTS} attempts")
+}
+
+fn record_epss_lookup_success(connection: &Connection, records: u64) -> Result<()> {
+    let records =
+        i64::try_from(records).context("EPSS result count exceeds SQLite integer range")?;
+    let changed = connection.execute(
+        "UPDATE source_sync_state SET phase='lookup',last_success_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+         last_error=NULL,items_synced=items_synced+?1 WHERE source_id='first-epss'",
+        [records],
+    )?;
+    if changed != 1 {
+        bail!("FIRST EPSS source state is missing; run database migration");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -892,6 +1125,18 @@ fn record_request_attempt(
 }
 
 fn wait_for_nvd_spacing(last_request_at: Option<&str>, minimum: Duration) -> Result<()> {
+    wait_for_source_spacing("NVD", last_request_at, minimum)
+}
+
+fn wait_for_epss_spacing(last_request_at: Option<&str>, minimum: Duration) -> Result<()> {
+    wait_for_source_spacing("FIRST EPSS", last_request_at, minimum)
+}
+
+fn wait_for_source_spacing(
+    source: &str,
+    last_request_at: Option<&str>,
+    minimum: Duration,
+) -> Result<()> {
     if minimum.is_zero() {
         return Ok(());
     }
@@ -899,9 +1144,10 @@ fn wait_for_nvd_spacing(last_request_at: Option<&str>, minimum: Duration) -> Res
         return Ok(());
     };
     let previous = DateTime::parse_from_rfc3339(last_request_at)
-        .with_context(|| format!("invalid stored NVD request time: {last_request_at}"))?;
+        .with_context(|| format!("invalid stored {source} request time: {last_request_at}"))?;
     let elapsed = Utc::now().signed_duration_since(previous.with_timezone(&Utc));
-    let minimum_chrono = ChronoDuration::from_std(minimum).context("NVD spacing is too large")?;
+    let minimum_chrono = ChronoDuration::from_std(minimum)
+        .with_context(|| format!("{source} spacing is too large"))?;
     if elapsed < minimum_chrono {
         let remaining = (minimum_chrono - elapsed)
             .to_std()
@@ -1448,6 +1694,171 @@ mod tests {
             "Synthetic exact-lookup fixture"
         );
         assert!(database::get_cve(&db, "CVE-2099-10001").unwrap().is_none());
+    }
+
+    #[test]
+    fn epss_lookup_uses_exact_cve_filter_and_reuses_fresh_attributed_cache() {
+        let mut db = memory_db();
+        let fixture_id = "CVE-2021-44228";
+        let body = format!(
+            r#"{{"status":"OK","status-code":200,"total":1,"data":[{{"cve":"{fixture_id}","epss":"0.840000000","percentile":"0.990000000","date":"2026-11-27"}}]}}"#
+        );
+        let (url, server) = serve(vec![response("200 OK", &body, "")]);
+
+        let score = lookup_epss_score_at(&mut db, &url, fixture_id, Duration::ZERO, Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        assert_eq!(score.cve_id, fixture_id);
+        assert!((score.score - 0.84).abs() < 1e-12);
+        assert!((score.percentile - 0.99).abs() < 1e-12);
+        assert_eq!(score.score_date, "2026-11-27");
+        assert_eq!(score.source_id, "first-epss");
+        assert_eq!(score.attribution, "FIRST EPSS");
+        assert_eq!(score.source_url, format!("{url}?cve={fixture_id}"));
+        assert_eq!(
+            database::latest_epss_score(&db, fixture_id)
+                .unwrap()
+                .unwrap()
+                .score,
+            0.84
+        );
+        assert_eq!(database::counts(&db).unwrap().vulnerabilities, 0);
+        let request = server.join().unwrap().remove(0);
+        assert!(request.contains("GET /?cve=CVE-2021-44228 HTTP/1.1"));
+
+        let cached = lookup_epss_score_at(
+            &mut db,
+            "http://127.0.0.1:1/unreachable",
+            fixture_id,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cached.retrieved_at, score.retrieved_at);
+        let state = database::source_sync_states(&db)
+            .unwrap()
+            .into_iter()
+            .find(|item| item.source_id == "first-epss")
+            .unwrap();
+        assert!(!state.enabled);
+        assert!(state.last_success_at.is_some());
+        assert_eq!(state.phase, "lookup");
+    }
+
+    #[test]
+    fn epss_lookup_refreshes_expired_local_score() {
+        let mut db = memory_db();
+        database::store_epss_score(
+            &db,
+            "CVE-2021-44228",
+            0.10,
+            0.50,
+            "2026-11-26",
+            "https://api.first.org/data/v1/epss?cve=CVE-2021-44228",
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE epss_scores SET retrieved_at='2020-01-01T00:00:00Z' WHERE cve_id='CVE-2021-44228'",
+            [],
+        )
+        .unwrap();
+        let body = r#"{"status":"OK","status-code":200,"total":1,"data":[{"cve":"CVE-2021-44228","epss":"0.200000000","percentile":"0.600000000","date":"2026-11-27"}]}"#;
+        let (url, server) = serve(vec![response("200 OK", body, "")]);
+
+        let score = lookup_epss_score_at(
+            &mut db,
+            &url,
+            "CVE-2021-44228",
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(score.score_date, "2026-11-27");
+        assert!((score.score - 0.20).abs() < 1e-12);
+        assert!(
+            database::fresh_epss_score(&db, "CVE-2021-44228", EPSS_CACHE_TTL)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn epss_lookup_rejects_mismatched_ids_and_invalid_probability_or_date() {
+        let fixtures = [
+            r#"{"status":"OK","status-code":200,"total":1,"data":[{"cve":"CVE-2021-44229","epss":"0.8","percentile":"0.9","date":"2026-11-27"}]}"#,
+            r#"{"status":"OK","status-code":200,"total":1,"data":[{"cve":"CVE-2021-44228","epss":"1.2","percentile":"0.9","date":"2026-11-27"}]}"#,
+            r#"{"status":"OK","status-code":200,"total":1,"data":[{"cve":"CVE-2021-44228","epss":"0.8","percentile":"0.9","date":"2026-13-27"}]}"#,
+        ];
+        for body in fixtures {
+            let mut db = memory_db();
+            let (url, server) = serve(vec![response("200 OK", body, "")]);
+            let result = lookup_epss_score_at(
+                &mut db,
+                &url,
+                "CVE-2021-44228",
+                Duration::ZERO,
+                Duration::ZERO,
+            );
+            assert!(result.is_err());
+            assert!(database::latest_epss_score(&db, "CVE-2021-44228")
+                .unwrap()
+                .is_none());
+            let state = database::source_sync_states(&db)
+                .unwrap()
+                .into_iter()
+                .find(|item| item.source_id == "first-epss")
+                .unwrap();
+            assert!(state.last_error.is_some());
+            let lease_released: bool = db
+                .query_row(
+                    "SELECT lease_owner IS NULL FROM source_sync_state WHERE source_id='first-epss'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(lease_released);
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn epss_lookup_retries_transient_errors_but_stops_on_excessive_retry_after() {
+        let mut db = memory_db();
+        let body = r#"{"status":"OK","status-code":200,"total":0,"data":[]}"#;
+        let (url, server) = serve(vec![
+            response("503 Service Unavailable", "", ""),
+            response("200 OK", body, ""),
+        ]);
+        assert!(lookup_epss_score_at(
+            &mut db,
+            &url,
+            "CVE-2021-44228",
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(server.join().unwrap().len(), 2);
+
+        let mut db = memory_db();
+        let (url, server) = serve(vec![response(
+            "429 Too Many Requests",
+            "",
+            "Retry-After: 60\r\n",
+        )]);
+        let error = lookup_epss_score_at(
+            &mut db,
+            &url,
+            "CVE-2021-44228",
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("beyond the 5s safety limit"));
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 
     #[test]

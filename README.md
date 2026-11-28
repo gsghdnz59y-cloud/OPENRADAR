@@ -2,20 +2,21 @@
 
 **Online-first, evidence-led vulnerability intelligence and authorized asset-assessment workspace.**
 
-> Status: incremental backend foundation (`0.1.0`). This increment adds online NVD/CISA intelligence retrieval, automatic RIPE NCC Iraq allocation snapshots and history, local caching/search, provenance, scheduling controls, and an exact-target asset/authorization register. It does **not** complete the requested platform, perform active assessment, verify ownership or vulnerabilities, or claim that an allocation is a live host.
+> Status: incremental backend foundation (`0.1.0`). This increment adds online NVD/CISA intelligence retrieval, an exact-CVE FIRST EPSS lookup, automatic RIPE NCC Iraq allocation snapshots and history, local caching/search, provenance, scheduling controls, and an exact-target asset/authorization register. It does **not** complete the requested platform, perform active assessment, verify ownership or vulnerabilities, or claim that an allocation is a live host.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for the unreleased incremental history.
 
-OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 and other Linux systems. Retrieved data is cached in a local SQLite database for search and outage resilience. Network access occurs only when an online CVE lookup, sync command, or explicitly started foreground watcher is used; startup, status, and local-only lookups do not contact external services.
+OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 and other Linux systems. Retrieved data is cached in a local SQLite database for search and outage resilience. Network access occurs only when an online CVE/EPSS lookup, sync command, or explicitly started foreground watcher is used; startup, status, and local database searches do not contact external services.
 
 ## Implemented today
 
 - Rust CLI with `sync run`, `sync status`, `sync pause`, `sync resume`, `sync set-interval`, and `sync watch`, alongside local lookup/import and backup commands.
-- Additive SQLite v4–v8 migrations for per-source synchronization state, an exact-target asset inventory with expiring/revocable authorization assertions, CISA KEV metadata, NVD corpus opt-out, and retained RIPE IQ snapshot history; existing workspace records are preserved.
+- Additive SQLite v4–v9 migrations for per-source synchronization state, an exact-target asset inventory with expiring/revocable authorization assertions, CISA KEV metadata, NVD corpus opt-out, retained RIPE IQ snapshot history, and an on-demand EPSS cache; existing workspace records are preserved.
 - Automatic RIPE NCC Iraq (`IQ`) allocation refresh from the official delegated-statistics snapshot, with bounded retrieval, MD5 companion verification, conditional requests, strict full-file validation, atomic snapshot activation, and added/removed/changed history.
 - IPv4/IPv6 range parsing for RIR delegated extended files and exact local IP-in-allocation lookups. Lookup results retain their source and snapshot date.
 - Local asset registration for the requested device categories, operator-recorded identification confidence, target canonicalization without DNS resolution, and eligibility preview limited to the exact registered IP/DNS target with a current, unrevoked, unexpired authorization assertion.
 - Online exact-CVE NVD lookup using the API's `cveIds` filter, caching only the selected returned record with provenance and shared request throttling; the much larger paginated corpus sync remains an explicit optional operation. `NVD_API_KEY` is optional and read only from the process environment.
+- Online exact-CVE FIRST EPSS lookup using its `cve` filter, strict score/percentile/date validation, one-second per-source pacing, bounded retries/response size, source attribution/provenance, and a 24-hour local cache. It is on-demand only and is not part of the watcher or bulk data acquisition.
 - Online CISA KEV snapshot retrieval with ETag/Last-Modified conditional requests, bounded response size, validation, atomic activation, version/date metadata, record provenance, per-entry history, and preservation of optional CWE and forensic-triage fields; local file import remains available as an optional offline recovery path.
 - Bounded retries for transient network/server/rate-limit failures, honoring numeric and HTTP-date `Retry-After` values without shortening provider-specified delays; saved error status, configurable intervals, and a foreground schedule watcher with persisted pause/resume state.
 - Backup command using SQLite `VACUUM INTO`; it refuses to overwrite an existing backup.
@@ -24,7 +25,7 @@ OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 an
 
 ## Not implemented (do not assume otherwise)
 
-No active network collection/scanning, scanner allowlist runner, fingerprinting, vulnerability checks or confirmed vulnerability findings; no device model/OS fingerprint catalog, EPSS, OSV, GitHub Advisory, CVE List V5, vendor/CERT sync; no RIR providers beyond the RIPE IQ source; no TUI or web dashboard; no assessment execution/history, GitHub synchronization, secret review workflow, notifications, or export reports; no native ARM64 device test has been performed. The watcher is foreground-only and must be started by the operator; OPENRADAR does not install a system service or run unattended after exit. Asset grants and device-identification confidence are operator assertions, not independent proof. These remain roadmap work, not release claims. No scan data or vulnerability results are fabricated.
+No active network collection/scanning, scanner allowlist runner, fingerprinting, vulnerability checks or confirmed vulnerability findings; no device model/OS fingerprint catalog, OSV, GitHub Advisory, CVE List V5, vendor/CERT sync, or product/version matching; no RIR providers beyond the RIPE IQ source; no TUI or web dashboard; no assessment execution/history, GitHub synchronization, secret review workflow, notifications, or export reports; no native ARM64 device test has been performed. The watcher is foreground-only and must be started by the operator; OPENRADAR does not install a system service or run unattended after exit. Asset grants and device-identification confidence are operator assertions, not independent proof. These remain roadmap work, not release claims. No scan data or vulnerability results are fabricated.
 
 ## Install
 
@@ -61,6 +62,7 @@ openradar init
 openradar status
 openradar sync run
 openradar cve-lookup CVE-2024-1234  # replace with the CVE identifier you need
+openradar epss-lookup CVE-2024-1234  # optional FIRST probability/percentile lookup
 openradar ip 192.0.2.10
 ```
 
@@ -133,7 +135,17 @@ openradar cve-search CVE --severity CRITICAL
 openradar cve-search "remote code execution" --severity HIGH
 ```
 
-The current NVD normalizer stores CVE ID, English description, publication/modification dates, and CVSS score/severity when supplied. It does not yet ingest CPE applicability, CWE, or affected-product/configuration data; product/vendor matching, EPSS, and multi-source exploit indicators are not implemented. A cached NVD record remains searchable while offline. A CVE record is reference data and does not establish that any asset is affected or vulnerable.
+The current NVD normalizer stores CVE ID, English description, publication/modification dates, and CVSS score/severity when supplied. It does not yet ingest CPE applicability, CWE, or affected-product/configuration data; product/vendor matching and multi-source exploit indicators are not implemented. A cached NVD record remains searchable while offline. A CVE record is reference data and does not establish that any asset is affected or vulnerable.
+
+### FIRST EPSS exact-CVE lookup
+
+For one CVE, fetch the official FIRST EPSS probability score and percentile without downloading a dataset:
+
+```sh
+openradar epss-lookup CVE-2024-1234
+```
+
+OPENRADAR validates the exact returned CVE, 0–1 values, and score date; requests are serialized by the FIRST EPSS lease, spaced at least one second apart, and limited to three attempts and a 256 KiB response. A validated result is cached locally for 24 hours with the official source URL, score date, retrieval time, and FIRST attribution. The API is intended for individual/small-batch queries; this command does not bulk-sync EPSS and is excluded from the watcher. FIRST’s materials request attribution but do not establish a clear redistribution license, so this feature is local lookup/cache functionality, not permission to republish EPSS data. EPSS is a 30-day probability estimate, not severity, confirmed exploitation, or proof that an asset is affected.
 
 Full-corpus NVD synchronization remains a deliberate opt-in via `openradar sync run --source nvd`; `--source all` also includes it. It may populate a large local index and is not needed for exact-CVE lookups. Schema v7 disables its unattended watcher by default, and `openradar sync` or `openradar sync run` without a source performs only the lightweight CISA KEV snapshot sync.
 
