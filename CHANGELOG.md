@@ -9,6 +9,8 @@ This file records incremental repository changes. An `Unreleased` entry is not a
 - Resumable online NVD CVE synchronization and conditional CISA KEV snapshot synchronization, with local caching, provenance, retries, source status, scheduling controls, and additive SQLite migration.
 - Additive SQLite v6 migration preserving optional CISA CWE codes and forensic-triage metadata in both active KEV entries and catalog history, with malformed-refresh rollback coverage.
 - Exact-CVE NVD lookup through `cveIds`, caching only the requested record; default sync now targets CISA KEV, and additive SQLite v7 disables unattended NVD corpus synchronization by default while preserving explicit manual sync.
+- Automatic Iraq allocation refresh from the official RIPE NCC delegated-statistics source, with conditional retrieval, published MD5 verification, whole-snapshot validation, and atomic activation of IQ-only records.
+- Additive SQLite v8 retains filtered RIPE IQ snapshots, per-snapshot allocation changes, current IP lookup provenance, and a 24-hour scheduled refresh interval; local RIR file import remains an offline fallback.
 - A local asset registry for exact IP addresses and ASCII DNS names, requested device categories, operator-recorded identification confidence and basis, and asset status counts.
 - Separate, expiring and revocable authorization assertions tied to each exact registered asset, plus a local eligibility preview and authorization history.
 - A security disclosure policy and a Bitcoin donation-address QR that encodes the user-provided address exactly.
@@ -17,4 +19,5 @@ This file records incremental repository changes. An `Unreleased` entry is not a
 
 - Asset registration, authorization, eligibility, inventory search, and status are local-only; they do not resolve DNS or contact targets.
 - A grant, evidence reference, or `operator-confirmed` label is an operator assertion, not independent proof.
+- RIPE IQ denotes the allocation holder's registered country, not IP geolocation or active-host presence; the opaque holder ID is not treated as stable organization identity.
 - Active assessment/scanning, assessment history, device fingerprinting, the dashboard, and other intelligence providers remain unimplemented.

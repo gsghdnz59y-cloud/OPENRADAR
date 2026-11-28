@@ -1,6 +1,7 @@
 use crate::{database, vulnerability};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use md5::{Digest, Md5};
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::header::{
     HeaderName, HeaderValue, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, RETRY_AFTER,
@@ -13,14 +14,25 @@ use std::{io::Read, thread, time::Duration};
 pub const NVD_API_URL: &str = "https://services.nvd.nist.gov/rest/json/cves/2.0";
 pub const CISA_KEV_URL: &str =
     "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
+pub const RIPE_IQ_URL: &str =
+    "https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-extended-latest";
 const NVD_PAGE_SIZE: u64 = 2_000;
 const NVD_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const NVD_LOOKUP_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const CISA_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const RIPE_MAX_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+const RIPE_CHECKSUM_MAX_RESPONSE_BYTES: usize = 1024;
 const MAX_ATTEMPTS: usize = 3;
 const WATCH_POLL_SECONDS: u64 = 30;
 const ERROR_RETRY_SECONDS: i64 = 300;
 const SOURCE_LEASE_SECONDS: i64 = 180;
+
+#[derive(Clone, Copy)]
+struct SyncEndpoints<'a> {
+    cisa: &'a str,
+    nvd: &'a str,
+    ripe: &'a str,
+}
 
 #[derive(Debug, Serialize)]
 pub struct SourceRunSummary {
@@ -70,21 +82,29 @@ pub fn run_selected(
         bail!("--max-pages must be greater than zero");
     }
     let selected: &[&str] = match source {
-        "all" => &["cisa-kev", "nvd"],
+        "all" => &["cisa-kev", "nvd", "rir-iq"],
         "nvd" => &["nvd"],
         "cisa-kev" => &["cisa-kev"],
-        _ => bail!("unknown sync source '{source}'; use all, nvd, or cisa-kev"),
+        "rir-iq" => &["rir-iq"],
+        _ => bail!("unknown sync source '{source}'; use all, nvd, cisa-kev, or rir-iq"),
+    };
+    if source == "rir-iq" && max_pages.is_some() {
+        bail!("--max-pages applies only to paginated NVD synchronization");
+    };
+    let endpoints = SyncEndpoints {
+        cisa: CISA_KEV_URL,
+        nvd: NVD_API_URL,
+        ripe: RIPE_IQ_URL,
     };
     let mut summary = SyncRunSummary {
         sources: Vec::with_capacity(selected.len()),
         failed_sources: 0,
     };
     for source_id in selected {
-        let result = run_source(
+        let result = run_source_at(
             connection,
             source_id,
-            CISA_KEV_URL,
-            NVD_API_URL,
+            endpoints,
             max_pages,
             Duration::from_secs(6),
             Duration::from_secs(if *source_id == "nvd" { 6 } else { 1 }),
@@ -199,11 +219,34 @@ fn lookup_nvd_cve_under_lease(
     Ok(Some(record))
 }
 
+#[cfg(test)]
 fn run_source(
     connection: &mut Connection,
     source_id: &str,
     cisa_url: &str,
     nvd_url: &str,
+    max_pages: Option<u64>,
+    min_nvd_spacing: Duration,
+    retry_base: Duration,
+) -> SourceRunSummary {
+    run_source_at(
+        connection,
+        source_id,
+        SyncEndpoints {
+            cisa: cisa_url,
+            nvd: nvd_url,
+            ripe: RIPE_IQ_URL,
+        },
+        max_pages,
+        min_nvd_spacing,
+        retry_base,
+    )
+}
+
+fn run_source_at(
+    connection: &mut Connection,
+    source_id: &str,
+    endpoints: SyncEndpoints<'_>,
     max_pages: Option<u64>,
     min_nvd_spacing: Duration,
     retry_base: Duration,
@@ -226,15 +269,16 @@ fn run_source(
         Err(error) => return failed_source_summary(connection, source_id, error),
     };
     let result = match source_id {
-        "cisa-kev" => sync_cisa(connection, cisa_url, retry_base, &lease_owner),
+        "cisa-kev" => sync_cisa(connection, endpoints.cisa, retry_base, &lease_owner),
         "nvd" => sync_nvd(
             connection,
-            nvd_url,
+            endpoints.nvd,
             max_pages,
             min_nvd_spacing,
             retry_base,
             &lease_owner,
         ),
+        "rir-iq" => sync_ripe_iq(connection, endpoints.ripe, retry_base, &lease_owner),
         _ => Err(anyhow::anyhow!(
             "unknown synchronization source: {source_id}"
         )),
@@ -392,6 +436,152 @@ fn sync_cisa(
             imported.catalog_version, imported.date_released, imported.imported
         ),
     })
+}
+
+fn sync_ripe_iq(
+    connection: &mut Connection,
+    url: &str,
+    retry_base: Duration,
+    lease_owner: &str,
+) -> Result<SourceRunSummary> {
+    let client = http_client_with_timeout(Duration::from_secs(120))?;
+    let state = database::source_sync_states(connection)?
+        .into_iter()
+        .find(|item| item.source_id == "rir-iq")
+        .context("RIPE IQ source state is missing; run database migration")?;
+    let mut headers = Vec::new();
+    if let Some(etag) = state.etag.as_deref() {
+        headers.push((IF_NONE_MATCH, etag.to_string()));
+    }
+    if let Some(last_modified) = state.http_last_modified.as_deref() {
+        headers.push((IF_MODIFIED_SINCE, last_modified.to_string()));
+    }
+    record_request_attempt(connection, "rir-iq", lease_owner)?;
+    eprintln!("RIPE IQ: fetching the official delegated-statistics snapshot");
+    let response = http_get(
+        &client,
+        url,
+        &[],
+        &headers,
+        RIPE_MAX_RESPONSE_BYTES,
+        retry_base,
+    )?;
+    if response.status == reqwest::StatusCode::NOT_MODIFIED {
+        if state.last_success_at.is_none() {
+            bail!("RIPE NCC returned 304 but OPENRADAR has no verified IQ snapshot");
+        }
+        database::record_source_not_modified(
+            connection,
+            "rir-iq",
+            response.etag.as_deref(),
+            response.last_modified.as_deref(),
+        )?;
+        return Ok(SourceRunSummary {
+            source_id: "rir-iq".to_string(),
+            status: "not_modified".to_string(),
+            records_processed: 0,
+            pages_processed: 1,
+            complete: true,
+            cursor: 0,
+            total: state.total,
+            message:
+                "Official RIPE IQ snapshot is unchanged; cached allocation state remains active."
+                    .to_string(),
+        });
+    }
+    if response.status != reqwest::StatusCode::OK {
+        bail!(
+            "RIPE NCC delegated-statistics endpoint returned unexpected HTTP status {}",
+            response.status
+        );
+    }
+
+    let filename = url
+        .split('?')
+        .next()
+        .and_then(|path| path.rsplit('/').next())
+        .filter(|name| !name.is_empty())
+        .context("RIPE snapshot URL has no filename")?;
+    let checksum_url = format!("{url}.md5");
+    let checksum_response = http_get(
+        &client,
+        &checksum_url,
+        &[],
+        &[],
+        RIPE_CHECKSUM_MAX_RESPONSE_BYTES,
+        retry_base,
+    )?;
+    if checksum_response.status != reqwest::StatusCode::OK {
+        bail!(
+            "RIPE NCC checksum endpoint returned unexpected HTTP status {}",
+            checksum_response.status
+        );
+    }
+    let checksum_text = std::str::from_utf8(&checksum_response.body)
+        .context("RIPE checksum companion is not valid UTF-8")?;
+    let published_md5 = parse_ripe_md5_companion(checksum_text, filename)?;
+    let actual_md5 = format!("{:x}", Md5::digest(&response.body));
+    if !actual_md5.eq_ignore_ascii_case(&published_md5) {
+        bail!("RIPE snapshot does not match its published MD5 checksum");
+    }
+
+    let snapshot = crate::allocation::parse_ripe_iq_snapshot(&response.body)
+        .context("validating the official RIPE NCC delegated snapshot")?;
+    if snapshot
+        .records
+        .iter()
+        .any(|record| !matches!(record.status.as_str(), "allocated" | "assigned"))
+    {
+        bail!("RIPE IQ snapshot contains an unsupported allocation status");
+    }
+    let metadata = database::SyncResponseMetadata {
+        etag: response.etag,
+        last_modified: response.last_modified,
+    };
+    let imported =
+        database::import_ripe_iq_snapshot(connection, &snapshot, &actual_md5, url, &metadata)?;
+    eprintln!(
+        "RIPE IQ: validated snapshot {}; {} IQ allocation rows recorded",
+        imported.serial, imported.iq_records
+    );
+    Ok(SourceRunSummary {
+        source_id: "rir-iq".to_string(),
+        status: "ok".to_string(),
+        records_processed: imported.iq_records,
+        pages_processed: 1,
+        complete: true,
+        cursor: 0,
+        total: Some(imported.total_records),
+        message: format!(
+            "Activated RIPE snapshot {} dated {}; {} IQ ranges, {} added, {} removed, {} changed.",
+            imported.serial,
+            imported.snapshot_date,
+            imported.iq_records,
+            imported.added,
+            imported.removed,
+            imported.changed
+        ),
+    })
+}
+
+fn parse_ripe_md5_companion(text: &str, expected_filename: &str) -> Result<String> {
+    let (label, digest) = text
+        .trim()
+        .split_once('=')
+        .context("RIPE checksum companion is missing the equals separator")?;
+    let filename = label
+        .trim()
+        .strip_prefix("MD5 (")
+        .and_then(|value| value.strip_suffix(')'))
+        .context("RIPE checksum companion has an invalid file label")?;
+    let digest = digest.trim();
+    if filename != expected_filename
+        || digest.len() != 32
+        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        bail!("RIPE checksum companion does not identify the expected snapshot file");
+    }
+    Ok(digest.to_ascii_lowercase())
 }
 
 fn sync_nvd(
@@ -733,9 +923,13 @@ fn now_rfc3339() -> String {
 }
 
 fn http_client() -> Result<Client> {
+    http_client_with_timeout(Duration::from_secs(60))
+}
+
+fn http_client_with_timeout(timeout: Duration) -> Result<Client> {
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
+        .timeout(timeout)
         .user_agent(concat!(
             "OPENRADAR/",
             env!("CARGO_PKG_VERSION"),
@@ -1059,6 +1253,167 @@ mod tests {
         format!(
             r#"{{"startIndex":{start},"totalResults":{total},"resultsPerPage":1,"vulnerabilities":[{{"cve":{{"id":"{id}","published":"2026-11-01T00:00:00.000Z","lastModified":"{modified}","descriptions":[{{"lang":"en","value":"{summary}"}}],"metrics":{{"cvssMetricV31":[{{"cvssData":{{"baseScore":9.8,"baseSeverity":"CRITICAL"}}}}]}}}}}}]}}"#
         )
+    }
+
+    fn ripe_fixture(serial: u64, date: &str, rows: &[&str]) -> String {
+        let mut ipv4 = 0;
+        let mut ipv6 = 0;
+        let mut asn = 0;
+        for row in rows {
+            match row.split('|').nth(2).unwrap() {
+                "ipv4" => ipv4 += 1,
+                "ipv6" => ipv6 += 1,
+                "asn" => asn += 1,
+                kind => panic!("unexpected fixture resource type {kind}"),
+            }
+        }
+        format!(
+            "2|ripencc|{serial}|{}|19700101|{date}|+0100\n\
+             ripencc|*|ipv4|*|{ipv4}|summary\n\
+             ripencc|*|ipv6|*|{ipv6}|summary\n\
+             ripencc|*|asn|*|{asn}|summary\n{}\n",
+            rows.len(),
+            rows.join("\n")
+        )
+    }
+
+    fn ripe_md5_companion(filename: &str, body: &str) -> String {
+        format!("MD5 ({filename}) = {:x}\n", Md5::digest(body.as_bytes()))
+    }
+
+    #[test]
+    fn ripe_iq_sync_validates_checksum_filters_country_and_uses_conditional_requests() {
+        let mut db = memory_db();
+        let body = ripe_fixture(
+            123,
+            "20261127",
+            &[
+                "ripencc|IQ|ipv4|198.51.100.0|256|20250101|allocated|holder-iq",
+                "ripencc|US|ipv4|203.0.113.0|256|20250102|allocated|holder-us",
+            ],
+        );
+        let checksum = ripe_md5_companion("snapshot", &body);
+        let (base, server) = serve(vec![
+            response(
+                "200 OK",
+                &body,
+                "ETag: \"ripe-v1\"\r\nLast-Modified: Fri, 27 Nov 2026 23:11:53 GMT\r\n",
+            ),
+            response("200 OK", &checksum, ""),
+            response("304 Not Modified", "", "ETag: \"ripe-v1\"\r\n"),
+        ]);
+        let url = format!("{base}/snapshot");
+
+        let first = run_source_at(
+            &mut db,
+            "rir-iq",
+            SyncEndpoints {
+                cisa: CISA_KEV_URL,
+                nvd: NVD_API_URL,
+                ripe: &url,
+            },
+            None,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert_eq!(first.status, "ok");
+        assert_eq!(first.records_processed, 1);
+        let snapshots = database::list_ripe_iq_snapshots(&db, 10).unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].total_records, 2);
+        assert_eq!(snapshots[0].iq_records, 1);
+        assert_eq!(snapshots[0].added, 1);
+        let allocation = database::find_allocations(&db, "198.51.100.1".parse().unwrap())
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(allocation.source, "RIPE NCC delegated statistics");
+        assert_eq!(allocation.snapshot_date.as_deref(), Some("20261127"));
+        assert!(
+            database::find_allocations(&db, "203.0.113.1".parse().unwrap())
+                .unwrap()
+                .is_empty()
+        );
+
+        let second = run_source_at(
+            &mut db,
+            "rir-iq",
+            SyncEndpoints {
+                cisa: CISA_KEV_URL,
+                nvd: NVD_API_URL,
+                ripe: &url,
+            },
+            None,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert_eq!(second.status, "not_modified");
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("GET /snapshot HTTP/1.1"));
+        assert!(requests[1].starts_with("GET /snapshot.md5 HTTP/1.1"));
+        assert!(requests[2]
+            .to_ascii_lowercase()
+            .contains("if-none-match: \"ripe-v1\""));
+    }
+
+    #[test]
+    fn malformed_ripe_refresh_keeps_the_last_verified_snapshot() {
+        let mut db = memory_db();
+        let valid = ripe_fixture(
+            123,
+            "20261127",
+            &["ripencc|IQ|ipv4|198.51.100.0|256|20250101|allocated|holder-iq"],
+        );
+        let malformed = valid.replace("|256|", "|invalid-count|");
+        let responses = vec![
+            response("200 OK", &valid, "ETag: \"good\"\r\n"),
+            response("200 OK", &ripe_md5_companion("snapshot", &valid), ""),
+            response("200 OK", &malformed, "ETag: \"bad\"\r\n"),
+            response("200 OK", &ripe_md5_companion("snapshot", &malformed), ""),
+        ];
+        let (base, server) = serve(responses);
+        let url = format!("{base}/snapshot");
+        let first = run_source_at(
+            &mut db,
+            "rir-iq",
+            SyncEndpoints {
+                cisa: CISA_KEV_URL,
+                nvd: NVD_API_URL,
+                ripe: &url,
+            },
+            None,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert_eq!(first.status, "ok");
+        let failed = run_source_at(
+            &mut db,
+            "rir-iq",
+            SyncEndpoints {
+                cisa: CISA_KEV_URL,
+                nvd: NVD_API_URL,
+                ripe: &url,
+            },
+            None,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert_eq!(failed.status, "failed");
+        assert_eq!(database::list_ripe_iq_snapshots(&db, 10).unwrap().len(), 1);
+        assert_eq!(
+            database::find_allocations(&db, "198.51.100.1".parse().unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(database::source_sync_states(&db)
+            .unwrap()
+            .into_iter()
+            .find(|state| state.source_id == "rir-iq")
+            .unwrap()
+            .last_error
+            .is_some());
+        assert_eq!(server.join().unwrap().len(), 4);
     }
 
     #[test]

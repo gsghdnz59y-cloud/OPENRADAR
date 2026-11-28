@@ -38,6 +38,11 @@ enum Command {
         #[arg(long, default_value = "IQ")]
         country: String,
     },
+    /// Refresh and inspect verified RIPE NCC Iraq allocation snapshots.
+    Rir {
+        #[command(subcommand)]
+        action: RirAction,
+    },
     /// Look up allocation records and locally recorded observations for an IP address.
     Ip { address: String },
     /// Add a manually observed record; does not connect to the target.
@@ -146,11 +151,25 @@ enum AssetAction {
     Revoke { authorization_id: i64 },
 }
 
+#[derive(Subcommand, Debug)]
+enum RirAction {
+    /// Download, checksum, validate, and atomically activate the latest RIPE IQ snapshot.
+    Update,
+    /// List retained RIPE IQ snapshot metadata and per-snapshot change counts.
+    History {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show added, removed, or changed allocation records for one snapshot ID.
+    Changes { snapshot_id: i64 },
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum SyncSource {
     All,
     Nvd,
     CisaKev,
+    RirIq,
 }
 
 impl SyncSource {
@@ -159,6 +178,7 @@ impl SyncSource {
             Self::All => "all",
             Self::Nvd => "nvd",
             Self::CisaKev => "cisa-kev",
+            Self::RirIq => "rir-iq",
         }
     }
 }
@@ -167,6 +187,7 @@ impl SyncSource {
 enum ScheduledSource {
     Nvd,
     CisaKev,
+    RirIq,
 }
 
 impl ScheduledSource {
@@ -174,6 +195,7 @@ impl ScheduledSource {
         match self {
             Self::Nvd => "nvd",
             Self::CisaKev => "cisa-kev",
+            Self::RirIq => "rir-iq",
         }
     }
 }
@@ -332,6 +354,18 @@ fn main() -> Result<()> {
             Some(SyncAction::Watch) => sync::run_watch(&mut connection)?,
         },
         Command::ImportRir { file, country } => import_rir(&connection, &file, &country)?,
+        Command::Rir { action } => match action {
+            RirAction::Update => run_sync(&mut connection, SyncSource::RirIq, None)?,
+            RirAction::History { limit } => {
+                json(&database::list_ripe_iq_snapshots(&connection, limit)?)?;
+            }
+            RirAction::Changes { snapshot_id } => {
+                json(&database::ripe_iq_snapshot_changes(
+                    &connection,
+                    snapshot_id,
+                )?)?;
+            }
+        },
         Command::Ip { address } => {
             let ip: IpAddr = address
                 .parse()
@@ -513,5 +547,27 @@ mod tests {
             panic!("expected sync run command");
         };
         assert!(matches!(source, SyncSource::CisaKev));
+    }
+
+    #[test]
+    fn supports_ripe_iq_refresh_and_history_commands() {
+        let cli = Cli::try_parse_from(["openradar", "rir", "update"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Rir {
+                action: RirAction::Update
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["openradar", "sync", "run", "--source", "rir-iq"]).unwrap();
+        let Command::Sync {
+            action: Some(SyncAction::Run { source, .. }),
+        } = cli.command
+        else {
+            panic!("expected RIPE IQ sync command");
+        };
+        assert!(matches!(source, SyncSource::RirIq));
+        assert!(Cli::try_parse_from(["openradar", "rir", "history"]).is_ok());
+        assert!(Cli::try_parse_from(["openradar", "rir", "changes", "1"]).is_ok());
     }
 }

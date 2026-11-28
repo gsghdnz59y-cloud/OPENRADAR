@@ -2,7 +2,7 @@
 
 **Online-first, evidence-led vulnerability intelligence and authorized asset-assessment workspace.**
 
-> Status: incremental backend foundation (`0.1.0`). This increment adds resumable online synchronization from the official NVD CVE API and CISA KEV JSON catalog, local caching/search, provenance, status and scheduling controls, and a local exact-target asset/authorization register. It does **not** complete the requested platform, perform active assessment, verify ownership or vulnerabilities, or claim that an allocation is a live host.
+> Status: incremental backend foundation (`0.1.0`). This increment adds online NVD/CISA intelligence retrieval, automatic RIPE NCC Iraq allocation snapshots and history, local caching/search, provenance, scheduling controls, and an exact-target asset/authorization register. It does **not** complete the requested platform, perform active assessment, verify ownership or vulnerabilities, or claim that an allocation is a live host.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for the unreleased incremental history.
 
@@ -11,8 +11,9 @@ OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 an
 ## Implemented today
 
 - Rust CLI with `sync run`, `sync status`, `sync pause`, `sync resume`, `sync set-interval`, and `sync watch`, alongside local lookup/import and backup commands.
-- Additive SQLite v4–v7 migrations for per-source synchronization state, an exact-target asset inventory with expiring/revocable authorization assertions, CISA KEV metadata, and opt-out from unattended NVD corpus sync; existing workspace records are preserved.
-- IPv4/IPv6 range parsing for RIR delegated extended files, optional country filter (defaults to Iraq, `IQ`), and exact local IP-in-allocation lookups.
+- Additive SQLite v4–v8 migrations for per-source synchronization state, an exact-target asset inventory with expiring/revocable authorization assertions, CISA KEV metadata, NVD corpus opt-out, and retained RIPE IQ snapshot history; existing workspace records are preserved.
+- Automatic RIPE NCC Iraq (`IQ`) allocation refresh from the official delegated-statistics snapshot, with bounded retrieval, MD5 companion verification, conditional requests, strict full-file validation, atomic snapshot activation, and added/removed/changed history.
+- IPv4/IPv6 range parsing for RIR delegated extended files and exact local IP-in-allocation lookups. Lookup results retain their source and snapshot date.
 - Local asset registration for the requested device categories, operator-recorded identification confidence, target canonicalization without DNS resolution, and eligibility preview limited to the exact registered IP/DNS target with a current, unrevoked, unexpired authorization assertion.
 - Online exact-CVE NVD lookup using the API's `cveIds` filter, caching only the selected returned record with provenance and shared request throttling; the much larger paginated corpus sync remains an explicit optional operation. `NVD_API_KEY` is optional and read only from the process environment.
 - Online CISA KEV snapshot retrieval with ETag/Last-Modified conditional requests, bounded response size, validation, atomic activation, version/date metadata, record provenance, per-entry history, and preservation of optional CWE and forensic-triage fields; local file import remains available as an optional offline recovery path.
@@ -23,7 +24,7 @@ OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 an
 
 ## Not implemented (do not assume otherwise)
 
-No active network collection/scanning, scanner allowlist runner, fingerprinting, vulnerability checks or confirmed vulnerability findings; no device model/OS fingerprint catalog, EPSS, OSV, GitHub Advisory, CVE List V5, vendor/CERT sync; no RIR allocation downloader; no TUI or web dashboard; no assessment execution/history, GitHub synchronization, secret review workflow, notifications, or export reports; no native ARM64 device test has been performed. The watcher is foreground-only and must be started by the operator; OPENRADAR does not install a system service or run unattended after exit. Asset grants and device-identification confidence are operator assertions, not independent proof. These remain roadmap work, not release claims. No scan data or vulnerability results are fabricated.
+No active network collection/scanning, scanner allowlist runner, fingerprinting, vulnerability checks or confirmed vulnerability findings; no device model/OS fingerprint catalog, EPSS, OSV, GitHub Advisory, CVE List V5, vendor/CERT sync; no RIR providers beyond the RIPE IQ source; no TUI or web dashboard; no assessment execution/history, GitHub synchronization, secret review workflow, notifications, or export reports; no native ARM64 device test has been performed. The watcher is foreground-only and must be started by the operator; OPENRADAR does not install a system service or run unattended after exit. Asset grants and device-identification confidence are operator assertions, not independent proof. These remain roadmap work, not release claims. No scan data or vulnerability results are fabricated.
 
 ## Install
 
@@ -65,16 +66,20 @@ openradar ip 192.0.2.10
 
 `192.0.2.10` is from the documentation-only TEST-NET-1 block and is an example address, not a claimed observation.
 
-### Import Iraq allocation records
+### Automatically refresh Iraq allocation records
 
-Download the appropriate delegated-statistics file from the responsible RIR by a method and schedule consistent with that RIR's terms. Supply the local file explicitly:
+Iraq is in the RIPE NCC service region. Refresh the official RIPE NCC delegated-statistics snapshot without downloading or maintaining a file yourself:
 
 ```sh
-openradar import-rir ./delegated-apnic-extended-latest --country IQ
+openradar rir update
 openradar ip 203.0.113.10
+openradar rir history
+openradar rir changes 1   # replace 1 with a snapshot ID from `rir history`
 ```
 
-RIR allocations are registry records only. They are not evidence that an IP is routed, reachable, or hosts a service. The importer filters by country code and stores ranges without probing addresses.
+The adapter uses the official `delegated-ripencc-extended-latest` HTTPS source, fetches and verifies its published MD5 companion, validates the whole snapshot before import, and stores only rows for `registry=ripencc` and `cc=IQ`. The full 18 MB regional snapshot is transiently held in memory and is not stored in the database. Conditional ETag/Last-Modified requests avoid reprocessing unchanged snapshots. When `openradar sync watch` is running, the source is scheduled every 24 hours by default; the watcher remains a foreground process. An additive SQLite v8 migration retains each accepted filtered snapshot and records added, removed, and changed rows. `import-rir` remains available for an explicitly supplied offline file.
+
+RIPE's `IQ` field identifies the resource holder's registered country, not where an IP is used. Allocation records are not evidence that an IP is routed, reachable, hosting a service, or an active/authorized asset. The opaque holder ID is not stable between file versions and must not be treated as a durable organization identity. The adapter does not query RIPE Database objects or collect contact information; its data-use caveat is documented in [`docs/SOURCES.md`](docs/SOURCES.md).
 
 ### Store an authorized observation manually
 
@@ -138,6 +143,7 @@ The watcher is an operator-started foreground process. Its interval and pause st
 
 ```sh
 openradar sync set-interval cisa-kev 6
+openradar sync set-interval rir-iq 24
 openradar sync watch                      # Ctrl-C to stop
 openradar sync pause                      # pauses the watcher, not one-shot sync
 openradar sync resume
@@ -196,7 +202,7 @@ See [`SECURITY.md`](SECURITY.md) for reporting guidance and current security lim
 
 ## Data sources and terms
 
-This release does not bundle vulnerability/allocation data. Online integrations are currently limited to NVD CVE API and CISA KEV; RIR records still require local import. Other providers researched for future work are not integrated. See [`docs/SOURCES.md`](docs/SOURCES.md) for verified access, license, rate-limit, update, and integration notes. The application does not redistribute source datasets in this repository.
+This release does not bundle vulnerability/allocation data. Online integrations currently include the NVD CVE API, CISA KEV, and RIPE NCC Iraq delegated allocations. Other providers researched for future work are not integrated. See [`docs/SOURCES.md`](docs/SOURCES.md) for verified access, license, rate-limit, update, and integration notes. The application does not redistribute source datasets in this repository.
 
 ## Architecture
 

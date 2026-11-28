@@ -1,12 +1,12 @@
 use crate::{
-    allocation::{numeric_ip, DelegatedRecord},
+    allocation::{numeric_ip, DelegatedRecord, RirIqSnapshot},
     asset::{self, AssetCategory, AuthorizationBasis, CanonicalTarget, IdentificationConfidence},
 };
 use anyhow::{bail, Context, Result};
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use std::{net::IpAddr, path::Path, time::Duration};
+use std::{collections::BTreeMap, net::IpAddr, path::Path, time::Duration};
 
 #[derive(Debug, Serialize)]
 pub struct AllocationMatch {
@@ -18,6 +18,8 @@ pub struct AllocationMatch {
     pub prefix_len: Option<u8>,
     pub status: String,
     pub allocation_date: String,
+    pub source: String,
+    pub snapshot_date: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -55,6 +57,38 @@ pub struct AssetAuthorization {
     pub expires_at: String,
     pub revoked_at: Option<String>,
     pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RirSnapshotSummary {
+    pub id: i64,
+    pub serial: String,
+    pub snapshot_date: String,
+    pub source_url: String,
+    pub file_md5: String,
+    pub fetched_at: String,
+    pub total_records: u64,
+    pub iq_records: u64,
+    pub added: u64,
+    pub removed: u64,
+    pub changed: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RirAllocationChange {
+    pub change_type: String,
+    pub resource_type: String,
+    pub start_ip: String,
+    pub old_end_ip: Option<String>,
+    pub new_end_ip: Option<String>,
+    pub old_prefix_len: Option<u8>,
+    pub new_prefix_len: Option<u8>,
+    pub old_status: Option<String>,
+    pub new_status: Option<String>,
+    pub old_allocation_date: Option<String>,
+    pub new_allocation_date: Option<String>,
+    pub old_opaque_id: Option<String>,
+    pub new_opaque_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -321,6 +355,81 @@ fn migrate(connection: &mut Connection) -> Result<()> {
             .commit()
             .context("committing online-first NVD lookup migration")?;
     }
+
+    let version: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
+        [],
+        |row| row.get(0),
+    )?;
+    if version < 8 {
+        let transaction = connection
+            .transaction()
+            .context("starting RIPE IQ allocation history migration")?;
+        transaction
+            .execute_batch(
+                "CREATE TABLE rir_iq_snapshots(
+                    id INTEGER PRIMARY KEY,
+                    serial TEXT NOT NULL,
+                    snapshot_date TEXT NOT NULL,
+                    start_date TEXT NOT NULL,
+                    utc_offset TEXT NOT NULL,
+                    source_url TEXT NOT NULL,
+                    file_md5 TEXT NOT NULL CHECK(length(file_md5)=32),
+                    fetched_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                    total_records INTEGER NOT NULL CHECK(total_records>0),
+                    iq_records INTEGER NOT NULL CHECK(iq_records>0),
+                    UNIQUE(serial,file_md5)
+                 );
+                 CREATE INDEX idx_rir_iq_snapshots_date ON rir_iq_snapshots(snapshot_date DESC,id DESC);
+                 CREATE TABLE rir_iq_snapshot_allocations(
+                    snapshot_id INTEGER NOT NULL REFERENCES rir_iq_snapshots(id) ON DELETE CASCADE,
+                    ordinal INTEGER NOT NULL,
+                    registry TEXT NOT NULL CHECK(registry='ripencc'),
+                    country TEXT NOT NULL CHECK(country='IQ'),
+                    resource_type TEXT NOT NULL CHECK(resource_type IN ('ipv4','ipv6')),
+                    start_ip TEXT NOT NULL,
+                    end_ip TEXT NOT NULL,
+                    ip_version INTEGER NOT NULL CHECK(ip_version IN (4,6)),
+                    start_num TEXT NOT NULL,
+                    end_num TEXT NOT NULL,
+                    prefix_len INTEGER,
+                    status TEXT NOT NULL,
+                    allocation_date TEXT NOT NULL,
+                    opaque_id TEXT,
+                    PRIMARY KEY(snapshot_id,ordinal),
+                    UNIQUE(snapshot_id,resource_type,start_num)
+                 );
+                 CREATE INDEX idx_rir_iq_snapshot_range
+                    ON rir_iq_snapshot_allocations(snapshot_id,ip_version,start_num,end_num);
+                 CREATE TABLE rir_iq_allocation_changes(
+                    id INTEGER PRIMARY KEY,
+                    previous_snapshot_id INTEGER REFERENCES rir_iq_snapshots(id) ON DELETE CASCADE,
+                    snapshot_id INTEGER NOT NULL REFERENCES rir_iq_snapshots(id) ON DELETE CASCADE,
+                    change_type TEXT NOT NULL CHECK(change_type IN ('added','removed','changed')),
+                    resource_type TEXT NOT NULL CHECK(resource_type IN ('ipv4','ipv6')),
+                    start_ip TEXT NOT NULL,
+                    old_end_ip TEXT,
+                    new_end_ip TEXT,
+                    old_prefix_len INTEGER,
+                    new_prefix_len INTEGER,
+                    old_status TEXT,
+                    new_status TEXT,
+                    old_allocation_date TEXT,
+                    new_allocation_date TEXT,
+                    old_opaque_id TEXT,
+                    new_opaque_id TEXT
+                 );
+                 CREATE INDEX idx_rir_iq_changes_snapshot
+                    ON rir_iq_allocation_changes(snapshot_id,change_type,resource_type,start_ip);
+                 INSERT OR IGNORE INTO source_sync_state(source_id,interval_seconds,phase)
+                    VALUES('rir-iq',86400,'snapshot');
+                 INSERT INTO schema_migrations(version) VALUES(8);",
+            )
+            .context("applying RIPE IQ allocation history migration")?;
+        transaction
+            .commit()
+            .context("committing RIPE IQ allocation history migration")?;
+    }
     Ok(())
 }
 
@@ -337,12 +446,344 @@ pub fn import_allocation(
     Ok(changed > 0)
 }
 
+pub fn import_ripe_iq_snapshot(
+    connection: &mut Connection,
+    snapshot: &RirIqSnapshot,
+    file_md5: &str,
+    source_url: &str,
+    metadata: &SyncResponseMetadata,
+) -> Result<RirSnapshotSummary> {
+    if snapshot.records.is_empty() {
+        bail!("RIPE snapshot contains no IQ IPv4/IPv6 allocation rows");
+    }
+    if file_md5.len() != 32 || !file_md5.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("RIPE snapshot MD5 must contain exactly 32 hexadecimal characters");
+    }
+    let serial_number: u64 = snapshot
+        .serial
+        .parse()
+        .context("RIPE snapshot serial is not a valid integer")?;
+    let transaction = connection
+        .transaction()
+        .context("starting RIPE IQ snapshot transaction")?;
+    let previous: Option<(i64, String, String)> = transaction
+        .query_row(
+            "SELECT id,snapshot_date,serial FROM rir_iq_snapshots ORDER BY id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((_, previous_date, previous_serial)) = previous.as_ref() {
+        let previous_serial: u64 = previous_serial
+            .parse()
+            .context("stored RIPE snapshot serial is invalid")?;
+        if snapshot.end_date < *previous_date
+            || (snapshot.end_date == *previous_date && serial_number < previous_serial)
+        {
+            bail!("refusing to replace RIPE IQ state with an older snapshot");
+        }
+    }
+
+    let inserted = transaction.execute(
+        "INSERT OR IGNORE INTO rir_iq_snapshots(
+            serial,snapshot_date,start_date,utc_offset,source_url,file_md5,total_records,iq_records
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            snapshot.serial,
+            snapshot.end_date,
+            snapshot.start_date,
+            snapshot.utc_offset,
+            source_url,
+            file_md5.to_ascii_lowercase(),
+            snapshot.declared_records,
+            snapshot.records.len(),
+        ],
+    )?;
+    let snapshot_id = if inserted == 1 {
+        transaction.last_insert_rowid()
+    } else {
+        transaction.query_row(
+            "SELECT id FROM rir_iq_snapshots WHERE serial=?1 AND file_md5=?2",
+            params![snapshot.serial, file_md5.to_ascii_lowercase()],
+            |row| row.get(0),
+        )?
+    };
+
+    if inserted == 1 {
+        let previous_id = previous.map(|item| item.0);
+        let mut previous_records = match previous_id {
+            Some(id) => load_ripe_iq_records(&transaction, id)?
+                .into_iter()
+                .map(|record| {
+                    (
+                        (record.resource_type.clone(), record.start_num.clone()),
+                        record,
+                    )
+                })
+                .collect::<BTreeMap<_, _>>(),
+            None => BTreeMap::new(),
+        };
+        for (ordinal, record) in snapshot.records.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO rir_iq_snapshot_allocations(
+                    snapshot_id,ordinal,registry,country,resource_type,start_ip,end_ip,ip_version,
+                    start_num,end_num,prefix_len,status,allocation_date,opaque_id
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                params![
+                    snapshot_id,
+                    ordinal,
+                    record.registry,
+                    record.country,
+                    record.resource_type,
+                    record.start_ip,
+                    record.end_ip,
+                    record.ip_version,
+                    record.start_num,
+                    record.end_num,
+                    record.prefix_len,
+                    record.status,
+                    record.allocation_date,
+                    record.opaque_id,
+                ],
+            )?;
+            let key = (record.resource_type.clone(), record.start_num.clone());
+            match previous_records.remove(&key) {
+                Some(old) if old != *record => insert_ripe_allocation_change(
+                    &transaction,
+                    previous_id,
+                    snapshot_id,
+                    "changed",
+                    Some(&old),
+                    Some(record),
+                )?,
+                Some(_) => {}
+                None => insert_ripe_allocation_change(
+                    &transaction,
+                    previous_id,
+                    snapshot_id,
+                    "added",
+                    None,
+                    Some(record),
+                )?,
+            }
+        }
+        for old in previous_records.values() {
+            insert_ripe_allocation_change(
+                &transaction,
+                previous_id,
+                snapshot_id,
+                "removed",
+                Some(old),
+                None,
+            )?;
+        }
+    }
+
+    let changed = transaction.execute(
+        "UPDATE source_sync_state SET last_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+         last_success_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),last_error=NULL,
+         etag=COALESCE(?1,etag),http_last_modified=COALESCE(?2,http_last_modified),
+         cursor=0,total=?3,items_synced=?4,phase='snapshot'
+         WHERE source_id='rir-iq'",
+        params![
+            metadata.etag,
+            metadata.last_modified,
+            snapshot.declared_records,
+            snapshot.records.len(),
+        ],
+    )?;
+    if changed != 1 {
+        bail!("RIPE IQ synchronization state is missing; run database migration");
+    }
+    transaction
+        .commit()
+        .context("committing RIPE IQ snapshot and allocation changes")?;
+    read_ripe_iq_snapshot_summary(connection, snapshot_id)
+}
+
+fn insert_ripe_allocation_change(
+    connection: &Connection,
+    previous_snapshot_id: Option<i64>,
+    snapshot_id: i64,
+    change_type: &str,
+    old: Option<&DelegatedRecord>,
+    new: Option<&DelegatedRecord>,
+) -> Result<()> {
+    let record = new.or(old).context("allocation change has no record")?;
+    connection.execute(
+        "INSERT INTO rir_iq_allocation_changes(
+            previous_snapshot_id,snapshot_id,change_type,resource_type,start_ip,
+            old_end_ip,new_end_ip,old_prefix_len,new_prefix_len,old_status,new_status,
+            old_allocation_date,new_allocation_date,old_opaque_id,new_opaque_id
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+        params![
+            previous_snapshot_id,
+            snapshot_id,
+            change_type,
+            record.resource_type,
+            record.start_ip,
+            old.map(|item| item.end_ip.as_str()),
+            new.map(|item| item.end_ip.as_str()),
+            old.and_then(|item| item.prefix_len),
+            new.and_then(|item| item.prefix_len),
+            old.map(|item| item.status.as_str()),
+            new.map(|item| item.status.as_str()),
+            old.map(|item| item.allocation_date.as_str()),
+            new.map(|item| item.allocation_date.as_str()),
+            old.and_then(|item| item.opaque_id.as_deref()),
+            new.and_then(|item| item.opaque_id.as_deref()),
+        ],
+    )?;
+    Ok(())
+}
+
+fn load_ripe_iq_records(connection: &Connection, snapshot_id: i64) -> Result<Vec<DelegatedRecord>> {
+    let mut statement = connection.prepare(
+        "SELECT registry,country,resource_type,start_ip,end_ip,ip_version,start_num,end_num,
+                prefix_len,status,allocation_date,opaque_id
+         FROM rir_iq_snapshot_allocations WHERE snapshot_id=?1 ORDER BY ordinal",
+    )?;
+    let rows = statement.query_map([snapshot_id], |row| {
+        Ok(DelegatedRecord {
+            registry: row.get(0)?,
+            country: row.get(1)?,
+            resource_type: row.get(2)?,
+            start_ip: row.get(3)?,
+            end_ip: row.get(4)?,
+            ip_version: row.get::<_, i64>(5)? as u8,
+            start_num: row.get(6)?,
+            end_num: row.get(7)?,
+            prefix_len: row.get::<_, Option<i64>>(8)?.map(|value| value as u8),
+            status: row.get(9)?,
+            allocation_date: row.get(10)?,
+            opaque_id: row.get(11)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("reading RIPE IQ allocation snapshot")
+}
+
+pub fn list_ripe_iq_snapshots(
+    connection: &Connection,
+    limit: usize,
+) -> Result<Vec<RirSnapshotSummary>> {
+    let mut statement = connection.prepare(
+        "SELECT s.id,s.serial,s.snapshot_date,s.source_url,s.file_md5,s.fetched_at,
+                s.total_records,s.iq_records,
+                (SELECT count(*) FROM rir_iq_allocation_changes c WHERE c.snapshot_id=s.id AND c.change_type='added'),
+                (SELECT count(*) FROM rir_iq_allocation_changes c WHERE c.snapshot_id=s.id AND c.change_type='removed'),
+                (SELECT count(*) FROM rir_iq_allocation_changes c WHERE c.snapshot_id=s.id AND c.change_type='changed')
+         FROM rir_iq_snapshots s ORDER BY s.id DESC LIMIT ?1",
+    )?;
+    let rows = statement.query_map([limit.clamp(1, 500) as i64], |row| {
+        Ok(RirSnapshotSummary {
+            id: row.get(0)?,
+            serial: row.get(1)?,
+            snapshot_date: row.get(2)?,
+            source_url: row.get(3)?,
+            file_md5: row.get(4)?,
+            fetched_at: row.get(5)?,
+            total_records: row.get::<_, i64>(6)?.max(0) as u64,
+            iq_records: row.get::<_, i64>(7)?.max(0) as u64,
+            added: row.get::<_, i64>(8)?.max(0) as u64,
+            removed: row.get::<_, i64>(9)?.max(0) as u64,
+            changed: row.get::<_, i64>(10)?.max(0) as u64,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("listing RIPE IQ allocation snapshots")
+}
+
+fn read_ripe_iq_snapshot_summary(
+    connection: &Connection,
+    snapshot_id: i64,
+) -> Result<RirSnapshotSummary> {
+    connection
+        .query_row(
+            "SELECT s.id,s.serial,s.snapshot_date,s.source_url,s.file_md5,s.fetched_at,
+                    s.total_records,s.iq_records,
+                    (SELECT count(*) FROM rir_iq_allocation_changes c WHERE c.snapshot_id=s.id AND c.change_type='added'),
+                    (SELECT count(*) FROM rir_iq_allocation_changes c WHERE c.snapshot_id=s.id AND c.change_type='removed'),
+                    (SELECT count(*) FROM rir_iq_allocation_changes c WHERE c.snapshot_id=s.id AND c.change_type='changed')
+             FROM rir_iq_snapshots s WHERE s.id=?1",
+            [snapshot_id],
+            |row| {
+                Ok(RirSnapshotSummary {
+                    id: row.get(0)?,
+                    serial: row.get(1)?,
+                    snapshot_date: row.get(2)?,
+                    source_url: row.get(3)?,
+                    file_md5: row.get(4)?,
+                    fetched_at: row.get(5)?,
+                    total_records: row.get::<_, i64>(6)?.max(0) as u64,
+                    iq_records: row.get::<_, i64>(7)?.max(0) as u64,
+                    added: row.get::<_, i64>(8)?.max(0) as u64,
+                    removed: row.get::<_, i64>(9)?.max(0) as u64,
+                    changed: row.get::<_, i64>(10)?.max(0) as u64,
+                })
+            },
+        )
+        .context("reading RIPE IQ snapshot summary")
+}
+
+pub fn ripe_iq_snapshot_changes(
+    connection: &Connection,
+    snapshot_id: i64,
+) -> Result<Vec<RirAllocationChange>> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rir_iq_snapshots WHERE id=?1)",
+        [snapshot_id],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        bail!("unknown RIPE IQ snapshot id {snapshot_id}");
+    }
+    let mut statement = connection.prepare(
+        "SELECT change_type,resource_type,start_ip,old_end_ip,new_end_ip,
+                old_prefix_len,new_prefix_len,old_status,new_status,
+                old_allocation_date,new_allocation_date,old_opaque_id,new_opaque_id
+         FROM rir_iq_allocation_changes WHERE snapshot_id=?1
+         ORDER BY change_type,resource_type,start_ip LIMIT 5000",
+    )?;
+    let rows = statement.query_map([snapshot_id], |row| {
+        Ok(RirAllocationChange {
+            change_type: row.get(0)?,
+            resource_type: row.get(1)?,
+            start_ip: row.get(2)?,
+            old_end_ip: row.get(3)?,
+            new_end_ip: row.get(4)?,
+            old_prefix_len: row.get::<_, Option<i64>>(5)?.map(|value| value as u8),
+            new_prefix_len: row.get::<_, Option<i64>>(6)?.map(|value| value as u8),
+            old_status: row.get(7)?,
+            new_status: row.get(8)?,
+            old_allocation_date: row.get(9)?,
+            new_allocation_date: row.get(10)?,
+            old_opaque_id: row.get(11)?,
+            new_opaque_id: row.get(12)?,
+        })
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .context("reading RIPE IQ allocation changes")
+}
+
 pub fn find_allocations(connection: &Connection, ip: IpAddr) -> Result<Vec<AllocationMatch>> {
     let (version, number) = numeric_ip(ip);
     let mut statement = connection.prepare(
-        "SELECT registry,country,resource_type,start_ip,end_ip,prefix_len,status,allocation_date
-         FROM allocations WHERE ip_version=?1 AND start_num<=?2 AND end_num>=?2
-         ORDER BY length(start_num) ASC, start_num ASC LIMIT 100",
+        "WITH matching AS (
+            SELECT registry,country,resource_type,start_ip,end_ip,prefix_len,status,allocation_date,
+                   source,NULL AS snapshot_date,ip_version,start_num,end_num
+            FROM allocations WHERE ip_version=?1 AND start_num<=?2 AND end_num>=?2
+            UNION ALL
+            SELECT a.registry,a.country,a.resource_type,a.start_ip,a.end_ip,a.prefix_len,a.status,
+                   a.allocation_date,'RIPE NCC delegated statistics',s.snapshot_date,a.ip_version,
+                   a.start_num,a.end_num
+            FROM rir_iq_snapshot_allocations a
+            JOIN rir_iq_snapshots s ON s.id=a.snapshot_id
+            WHERE a.snapshot_id=(SELECT id FROM rir_iq_snapshots ORDER BY id DESC LIMIT 1)
+              AND a.ip_version=?1 AND a.start_num<=?2 AND a.end_num>=?2
+         )
+         SELECT registry,country,resource_type,start_ip,end_ip,prefix_len,status,allocation_date,source,snapshot_date
+         FROM matching ORDER BY length(start_num) ASC,start_num ASC LIMIT 100",
     )?;
     let rows = statement.query_map(params![version, number], |row| {
         Ok(AllocationMatch {
@@ -354,6 +795,8 @@ pub fn find_allocations(connection: &Connection, ip: IpAddr) -> Result<Vec<Alloc
             prefix_len: row.get(5)?,
             status: row.get(6)?,
             allocation_date: row.get(7)?,
+            source: row.get(8)?,
+            snapshot_date: row.get(9)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -955,8 +1398,31 @@ pub fn integrity_check(connection: &Connection) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::allocation::parse_delegated_line;
+    use crate::allocation::{parse_delegated_line, parse_ripe_iq_snapshot};
     use std::str::FromStr;
+
+    fn ripe_iq_fixture(serial: u64, date: &str, rows: &[&str]) -> RirIqSnapshot {
+        let mut ipv4 = 0;
+        let mut ipv6 = 0;
+        let mut asn = 0;
+        for row in rows {
+            match row.split('|').nth(2).unwrap() {
+                "ipv4" => ipv4 += 1,
+                "ipv6" => ipv6 += 1,
+                "asn" => asn += 1,
+                kind => panic!("unexpected fixture resource type {kind}"),
+            }
+        }
+        let contents = format!(
+            "2|ripencc|{serial}|{}|19700101|{date}|+0000\n\
+             ripencc|*|ipv4|*|{ipv4}|summary\n\
+             ripencc|*|ipv6|*|{ipv6}|summary\n\
+             ripencc|*|asn|*|{asn}|summary\n{}\n",
+            rows.len(),
+            rows.join("\n")
+        );
+        parse_ripe_iq_snapshot(contents.as_bytes()).unwrap()
+    }
 
     #[test]
     fn stores_searches_allocations_and_deduplicates() {
@@ -981,6 +1447,96 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn ripe_snapshot_activation_tracks_history_and_preserves_previous_state_on_invalid_input() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
+        let ripe_state = source_sync_states(&db)
+            .unwrap()
+            .into_iter()
+            .find(|state| state.source_id == "rir-iq")
+            .unwrap();
+        assert!(ripe_state.enabled);
+        assert_eq!(ripe_state.interval_seconds, 86_400);
+        let first = ripe_iq_fixture(
+            100,
+            "20261126",
+            &[
+                "ripencc|IQ|ipv4|198.51.100.0|256|20250101|allocated|holder-a",
+                "ripencc|IQ|ipv6|2001:db8:1::|48|20250102|assigned|holder-b",
+            ],
+        );
+        let first_result = import_ripe_iq_snapshot(
+            &mut db,
+            &first,
+            "00000000000000000000000000000064",
+            "https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-extended-latest",
+            &SyncResponseMetadata::default(),
+        )
+        .unwrap();
+        assert_eq!(first_result.added, 2);
+        assert_eq!(first_result.removed, 0);
+        let allocation = find_allocations(&db, "198.51.100.10".parse().unwrap())
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(allocation.source, "RIPE NCC delegated statistics");
+        assert_eq!(allocation.snapshot_date.as_deref(), Some("20261126"));
+        assert_eq!(allocation.end_ip, "198.51.100.255");
+
+        let second = ripe_iq_fixture(
+            101,
+            "20261127",
+            &[
+                "ripencc|IQ|ipv4|198.51.100.0|512|20250103|assigned|holder-a",
+                "ripencc|IQ|ipv4|203.0.113.0|256|20250104|allocated|holder-c",
+            ],
+        );
+        let second_result = import_ripe_iq_snapshot(
+            &mut db,
+            &second,
+            "00000000000000000000000000000065",
+            "https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-extended-latest",
+            &SyncResponseMetadata::default(),
+        )
+        .unwrap();
+        assert_eq!(second_result.added, 1);
+        assert_eq!(second_result.removed, 1);
+        assert_eq!(second_result.changed, 1);
+        let changed = ripe_iq_snapshot_changes(&db, second_result.id).unwrap();
+        assert_eq!(changed.len(), 3);
+        assert!(changed.iter().any(|item| {
+            item.change_type == "changed"
+                && item.start_ip == "198.51.100.0"
+                && item.old_end_ip.as_deref() == Some("198.51.100.255")
+                && item.new_end_ip.as_deref() == Some("198.51.101.255")
+        }));
+        let summaries = list_ripe_iq_snapshots(&db, 10).unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].id, second_result.id);
+        assert_eq!(summaries[0].added, 1);
+        assert_eq!(summaries[0].removed, 1);
+        assert_eq!(summaries[0].changed, 1);
+        assert!(find_allocations(&db, "2001:db8:1::1".parse().unwrap())
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            find_allocations(&db, "198.51.100.10".parse().unwrap()).unwrap()[0].end_ip,
+            "198.51.101.255"
+        );
+
+        assert!(import_ripe_iq_snapshot(
+            &mut db,
+            &first,
+            "not-a-checksum",
+            "https://ftp.ripe.net/pub/stats/ripencc/delegated-ripencc-extended-latest",
+            &SyncResponseMetadata::default(),
+        )
+        .is_err());
+        assert_eq!(list_ripe_iq_snapshots(&db, 10).unwrap().len(), 2);
+        assert_eq!(integrity_check(&db).unwrap(), "ok");
     }
 
     #[test]
@@ -1039,7 +1595,7 @@ mod tests {
         assert_eq!(record.source, "legacy test source");
         assert_eq!(record.source_id, "unknown");
         assert_eq!(counts(&db).unwrap().vulnerabilities, 1);
-        assert_eq!(source_sync_states(&db).unwrap().len(), 2);
+        assert_eq!(source_sync_states(&db).unwrap().len(), 3);
         assert_eq!(integrity_check(&db).unwrap(), "ok");
     }
 
@@ -1052,7 +1608,10 @@ mod tests {
                 applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
              );
              INSERT INTO schema_migrations(version) VALUES(1),(2),(3),(4),(5);
-             CREATE TABLE source_sync_state(source_id TEXT PRIMARY KEY,enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
+             CREATE TABLE source_sync_state(
+                source_id TEXT PRIMARY KEY,enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+                interval_seconds INTEGER NOT NULL DEFAULT 3600,phase TEXT NOT NULL DEFAULT 'idle'
+             );
              INSERT INTO source_sync_state(source_id,enabled) VALUES('nvd',1),('cisa-kev',1);
              CREATE TABLE kev_entries(
                 cve_id TEXT PRIMARY KEY, vendor_project TEXT NOT NULL, product TEXT NOT NULL,
@@ -1101,7 +1660,7 @@ mod tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         let nvd_enabled: i64 = db
             .query_row(
                 "SELECT enabled FROM source_sync_state WHERE source_id='nvd'",
@@ -1120,11 +1679,15 @@ mod tests {
         db.execute_batch(
             "DROP TABLE asset_authorizations;
              DROP TABLE assets;
+             DROP TABLE rir_iq_allocation_changes;
+             DROP TABLE rir_iq_snapshot_allocations;
+             DROP TABLE rir_iq_snapshots;
+             DELETE FROM source_sync_state WHERE source_id='rir-iq';
              ALTER TABLE kev_entries DROP COLUMN forensic_triage;
              ALTER TABLE kev_entries DROP COLUMN cwes_json;
              ALTER TABLE kev_entry_history DROP COLUMN forensic_triage;
              ALTER TABLE kev_entry_history DROP COLUMN cwes_json;
-             DELETE FROM schema_migrations WHERE version IN (5,6,7);",
+             DELETE FROM schema_migrations WHERE version IN (5,6,7,8);",
         )
         .unwrap();
 
@@ -1215,6 +1778,19 @@ mod tests {
             .next()
             .unwrap()
             .is_none());
+        let version: i64 = db
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 8);
+        let ripe_state = source_sync_states(&db)
+            .unwrap()
+            .into_iter()
+            .find(|state| state.source_id == "rir-iq")
+            .unwrap();
+        assert!(ripe_state.enabled);
+        assert_eq!(ripe_state.interval_seconds, 86_400);
         assert_eq!(integrity_check(&db).unwrap(), "ok");
     }
 
