@@ -2,11 +2,11 @@
 
 **Online-first, evidence-led vulnerability intelligence and authorized asset-assessment workspace.**
 
-> Status: incremental backend foundation (`0.1.0`). This increment adds online NVD/CISA intelligence retrieval, an exact-CVE FIRST EPSS lookup, automatic RIPE NCC Iraq allocation snapshots and history, local caching/search, provenance, scheduling controls, and an exact-target asset/authorization register. It does **not** complete the requested platform, perform active assessment, verify ownership or vulnerabilities, or claim that an allocation is a live host.
+> Status: incremental backend milestone (`0.1.0`). This increment adds targeted online NVD, FIRST EPSS, and OSV lookups, CISA intelligence retrieval, automatic RIPE NCC Iraq allocation snapshots and history, local caching/search for selected sources, provenance, scheduling controls, and an exact-target asset/authorization register. It does **not** complete the requested platform, perform active assessment, verify ownership or vulnerabilities, or claim that an allocation is a live host.
 
 See [`CHANGELOG.md`](CHANGELOG.md) for the unreleased incremental history.
 
-OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 and other Linux systems. Retrieved data is cached in a local SQLite database for search and outage resilience. Network access occurs only when an online CVE/EPSS lookup, sync command, or explicitly started foreground watcher is used; startup, status, and local database searches do not contact external services.
+OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 and other Linux systems. Selected retrieved data is cached in a local SQLite database for search and outage resilience. Network access occurs only when an online CVE/EPSS/OSV lookup, sync command, or explicitly started foreground watcher is used; startup, status, and local database searches do not contact external services.
 
 ## Implemented today
 
@@ -17,6 +17,7 @@ OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 an
 - Local asset registration for the requested device categories, operator-recorded identification confidence, target canonicalization without DNS resolution, and eligibility preview limited to the exact registered IP/DNS target with a current, unrevoked, unexpired authorization assertion.
 - Online exact-CVE NVD lookup using the API's `cveIds` filter, caching only the selected returned record with provenance and shared request throttling; the much larger paginated corpus sync remains an explicit optional operation. `NVD_API_KEY` is optional and read only from the process environment.
 - Online exact-CVE FIRST EPSS lookup using its `cve` filter, strict score/percentile/date validation, one-second per-source pacing, bounded retries/response size, source attribution/provenance, and a 24-hour local cache. It is on-demand only and is not part of the watcher or bulk data acquisition.
+- Explicit OSV package/version lookup for one ecosystem, package name, and version. It sends only those three fields to the fixed OSV API, retries transient errors up to three attempts with a six-second per-attempt timeout and a 2 MiB response cap, preserves advisory identifiers, aliases, dates, source-defined severity, affected ranges and references, and reports incomplete first-page results. The output is not cached and is not an asset vulnerability finding.
 - Online CISA KEV snapshot retrieval with ETag/Last-Modified conditional requests, bounded response size, validation, atomic activation, version/date metadata, record provenance, per-entry history, and preservation of optional CWE and forensic-triage fields; local file import remains available as an optional offline recovery path.
 - Bounded retries for transient network/server/rate-limit failures, honoring numeric and HTTP-date `Retry-After` values without shortening provider-specified delays; saved error status, configurable intervals, and a foreground schedule watcher with persisted pause/resume state.
 - Backup command using SQLite `VACUUM INTO`; it refuses to overwrite an existing backup.
@@ -25,7 +26,7 @@ OPENRADAR is designed as a small Rust application for Arch Linux ARM64/x86_64 an
 
 ## Not implemented (do not assume otherwise)
 
-No active network collection/scanning, scanner allowlist runner, fingerprinting, vulnerability checks or confirmed vulnerability findings; no device model/OS fingerprint catalog, OSV, GitHub Advisory, CVE List V5, vendor/CERT sync, or product/version matching; no RIR providers beyond the RIPE IQ source; no TUI or web dashboard; no assessment execution/history, GitHub synchronization, secret review workflow, notifications, or export reports; no native ARM64 device test has been performed. The watcher is foreground-only and must be started by the operator; OPENRADAR does not install a system service or run unattended after exit. Asset grants and device-identification confidence are operator assertions, not independent proof. These remain roadmap work, not release claims. No scan data or vulnerability results are fabricated.
+No active network collection/scanning, scanner allowlist runner, fingerprinting, or confirmed vulnerability findings; no asset-linked software inventory, general vendor/product/affected-version correlation, GitHub Advisory/CVE List V5/vendor/CERT sync, OSV bulk sync or persistent OSV cache; no RIR providers beyond RIPE IQ; no graphical dashboard or natural-language plan workflow; no assessment execution/history, GitHub synchronization, secret review workflow, notifications, or export reports; no native ARM64 device test has been performed. OSV is currently only a manual package/version query and does not correlate results with registered assets. The watcher is foreground-only and must be started by the operator; OPENRADAR does not install a system service or run unattended after exit. Asset grants and device-identification confidence are operator assertions, not independent proof. These remain roadmap work, not release claims. No scan data or vulnerability results are fabricated.
 
 ## Install
 
@@ -63,6 +64,7 @@ openradar status
 openradar sync run
 openradar cve-lookup CVE-2024-1234  # replace with the CVE identifier you need
 openradar epss-lookup CVE-2024-1234  # optional FIRST probability/percentile lookup
+openradar osv-lookup --ecosystem PyPI --package jinja2 --package-version 3.1.4
 openradar ip 192.0.2.10
 ```
 
@@ -147,6 +149,18 @@ openradar epss-lookup CVE-2024-1234
 
 OPENRADAR validates the exact returned CVE, 0–1 values, and score date; requests are serialized by the FIRST EPSS lease, spaced at least one second apart, and limited to three attempts and a 256 KiB response. A validated result is cached locally for 24 hours with the official source URL, score date, retrieval time, and FIRST attribution. The API is intended for individual/small-batch queries; this command does not bulk-sync EPSS and is excluded from the watcher. FIRST’s materials request attribution but do not establish a clear redistribution license, so this feature is local lookup/cache functionality, not permission to republish EPSS data. EPSS is a 30-day probability estimate, not severity, confirmed exploitation, or proof that an asset is affected.
 
+### Targeted OSV package/version query
+
+Query the official OSV API for advisories associated with one ecosystem, package name, and version:
+
+```sh
+openradar osv-lookup --ecosystem PyPI --package jinja2 --package-version 3.1.4
+```
+
+The request sends exactly the ecosystem, package name, and version to `https://api.osv.dev/v1/query`; it does not send an asset address, label, authorization reference, or evidence. These package strings can still reveal part of a software stack, so use the command only when that outbound query is acceptable. OSV documents registry-specific package-name matching and fuzzy matching of upstream versions. One logical query uses up to three attempts, each with a six-second timeout and a 2 MiB response cap; transient connection/timeouts and HTTP 429/5xx responses are retried. OPENRADAR honors a provider `Retry-After` value only up to five seconds and otherwise uses bounded backoff. It displays only the first page; if OSV supplies a next-page token, the result is marked incomplete. The output includes OSV IDs and aliases, publisher dates, source-provided severity, matched affected-package/range evidence, references, and an OSV source link. Results are not stored in SQLite and are not synchronized in the watcher.
+
+An OSV package/version match is not proof that the software is installed on a registered asset, that vulnerable code is reachable, or that a device is vulnerable. An empty response likewise does not establish that a package or asset is safe. OSV aggregates records with differing license terms; OPENRADAR does not bulk-ingest or redistribute them, and persistent caching or export remains subject to terms review.
+
 Full-corpus NVD synchronization remains a deliberate opt-in via `openradar sync run --source nvd`; `--source all` also includes it. It may populate a large local index and is not needed for exact-CVE lookups. Schema v7 disables its unattended watcher by default, and `openradar sync` or `openradar sync run` without a source performs only the lightweight CISA KEV snapshot sync.
 
 ### Scheduled synchronization controls
@@ -201,11 +215,12 @@ The importer validates the catalog envelope, declared entry count, required text
 
 ## Safety and privacy
 
-- No active target scanning is implemented. Provider synchronization contacts only the fixed official NVD/CISA endpoints.
+- No active target scanning is implemented. Provider operations contact only fixed official endpoints. The OSV lookup transmits only the submitted ecosystem, package name, and version.
 - No vulnerability is confirmed by version banners or by this catalog importer.
 - No external templates or plugins are executed.
 - Imported feeds are parsed as data only.
 - Do not import personal, confidential, or unauthorized information.
+- OSV results are reference advisories matched to the submitted package/version query; no asset identifier or evidence is sent, and the result is never treated as proof of installation or device vulnerability.
 - The legacy `authorized` observation flag and the new asset grant are operator assertions, not independently verified permission proof. The asset register requires an exact target and grant expiry, but no scanning is implemented.
 - Protect the local database and backups with operating-system file permissions and encrypted storage where appropriate.
 - Never commit credentials, private data, real investigation exports, or local database files.
@@ -214,7 +229,7 @@ See [`SECURITY.md`](SECURITY.md) for reporting guidance and current security lim
 
 ## Data sources and terms
 
-This release does not bundle vulnerability/allocation data. Online integrations currently include the NVD CVE API, CISA KEV, and RIPE NCC Iraq delegated allocations. Other providers researched for future work are not integrated. See [`docs/SOURCES.md`](docs/SOURCES.md) for verified access, license, rate-limit, update, and integration notes. The application does not redistribute source datasets in this repository.
+This release does not bundle vulnerability/allocation data. Online integrations currently include targeted NVD, FIRST EPSS, and OSV lookups, CISA KEV, and RIPE NCC Iraq delegated allocations. OSV is a one-query package/version lookup only; it is not a bulk feed or an asset finding. Other providers researched for future work are not integrated. See [`docs/SOURCES.md`](docs/SOURCES.md) for verified access, license, rate-limit, update, and integration notes. The application does not redistribute source datasets in this repository.
 
 ## Architecture
 

@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use openradar::{allocation::parse_delegated_line, asset, database, sync, vulnerability};
+use openradar::{allocation::parse_delegated_line, asset, database, osv, sync, vulnerability};
 use rusqlite::Connection;
 use std::{
     fs::File,
@@ -81,6 +81,15 @@ enum Command {
     CveLookup { cve_id: String },
     /// Look up one CVE's FIRST EPSS probability and percentile; results are cached locally for 24 hours.
     EpssLookup { cve_id: String },
+    /// Query OSV for advisories matching one ecosystem, package, and version; sends only those fields.
+    OsvLookup {
+        #[arg(long)]
+        ecosystem: String,
+        #[arg(long)]
+        package: String,
+        #[arg(long = "package-version", value_name = "VERSION")]
+        package_version: String,
+    },
     /// Create a consistent SQLite snapshot; output must not already exist.
     Backup { output: PathBuf },
 }
@@ -515,6 +524,21 @@ fn main() -> Result<()> {
                 None => println!("FIRST EPSS has no score for {cve_id}."),
             }
         }
+        Command::OsvLookup {
+            ecosystem,
+            package,
+            package_version,
+        } => {
+            eprintln!("Sending only the ecosystem, package name, and version to the official OSV API; no asset identifier, label, authorization reference, or evidence is sent.");
+            let result = osv::lookup_package_version(&ecosystem, &package, &package_version)?;
+            if result.advisories.is_empty() {
+                eprintln!("OSV returned no advisory for this query; that is not proof that a package or asset is safe.");
+            }
+            if let Some(warning) = result.warning {
+                eprintln!("{warning}");
+            }
+            json(&result)?;
+        }
         Command::Backup { output } => {
             if output.exists() {
                 bail!(
@@ -586,6 +610,26 @@ mod tests {
         assert!(matches!(
             cli.command,
             Command::EpssLookup { cve_id } if cve_id == "CVE-2021-44228"
+        ));
+    }
+
+    #[test]
+    fn supports_explicit_osv_package_version_lookup() {
+        let cli = Cli::try_parse_from([
+            "openradar",
+            "osv-lookup",
+            "--ecosystem",
+            "PyPI",
+            "--package",
+            "jinja2",
+            "--package-version",
+            "3.1.4",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::OsvLookup { ecosystem, package, package_version }
+                if ecosystem == "PyPI" && package == "jinja2" && package_version == "3.1.4"
         ));
     }
 }

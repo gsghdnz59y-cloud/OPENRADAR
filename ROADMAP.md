@@ -14,6 +14,7 @@ This list separates implemented work from future capabilities. Prioritize correc
 - [x] Online NVD CVE API bootstrap/page resume/delta sync with bounded responses, conservative pacing, retries, provenance, and transactional checkpoints
 - [x] Exact-CVE NVD API lookup with bounded single-record caching; default sync is CISA-only and unattended NVD corpus sync is disabled
 - [x] Exact-CVE FIRST EPSS API lookup with response validation, conservative pacing, bounded retries, provenance/attribution, 24-hour local cache, and watcher opt-out
+- [x] One-shot OSV query for an explicit ecosystem/package/version with bounded response, source-attributed affected-range evidence, pagination completeness flag, and no asset-vulnerability assertion
 - [x] Automatic RIPE NCC IQ delegated-statistics refresh with published MD5 verification, conditional requests, full-snapshot validation, atomic IQ-only activation, snapshot history, current IP provenance, and added/removed/changed diffs
 - [x] Source status, error persistence, pause/resume, configurable intervals, and foreground watcher
 - [x] Local mock-server tests for conditional requests, rollback, retries, duplicate/update behavior, and failed-page cursor safety
@@ -25,8 +26,8 @@ This list separates implemented work from future capabilities. Prioritize correc
 
 - [ ] Test builds on native Arch Linux ARM64 and ordinary Arch Linux x86_64; publish actual test matrix
 - [ ] Add service-manager packaging or another durable schedule option; current watcher runs only while foreground process is alive
-- [ ] Add source adapters one at a time (CVE List V5, OSV, GitHub Advisories, official advisories) only after rights, schema, and coverage review; do not add EPSS bulk ingestion until reuse rights are clarified
-- [ ] Add product/affected-version matching and multi-source exploit indicators with record-level provenance, plus filters for vendor, product, CVSS, KEV, and EPSS
+- [ ] Add source adapters one at a time (CVE List V5, GitHub Advisories, official advisories) only after rights, schema, and coverage review; expand OSV only after record-term review; do not add EPSS bulk ingestion until reuse rights are clarified
+- [ ] Add asset-linked package inventory, general vendor/product/affected-version correlation, multi-source exploit indicators and filters for vendor, product, CVSS, KEV, and EPSS; the current OSV command is a stand-alone user-entered package/version query
 - [ ] Expand official RIR allocation coverage to additional RIRs; the RIPE NCC Iraq (`IQ`) adapter is implemented with a daily watcher interval
 - [ ] Add model/vendor/OS/service fingerprints and evidence-aware device identification; clearly distinguish measured confirmation from inferred guesses
 - [ ] Add responsive TUI/dashboard with truthful statistics, natural-language request-to-plan review, operation progress, and cancellation

@@ -8,8 +8,6 @@ OSV.dev is an attractive technical source for an offline-first vulnerability too
 
 ### Access, endpoints, and format
 
-The documented lookup API is `https://api.osv.dev/v1/query` (POST JSON; package plus ecosystem and version, or commit). For example, `{"package":{"name":"serde","ecosystem":"crates.io"},"version":"1.0.0"}`. Responses contain `vulns` vulnerability objects. Large query responses paginate with `next_page_token`; API docs describe a 32 MiB response cap over HTTP/1.1 and no size cap over HTTP/2. The separate OSV schema defines records as UTF-8 JSON, with identifiers, modified/published timestamps, affected packages and ranges, references, and other fields. [3] [4]
-
 The documented lookup API is `https://api.osv.dev/v1/query` (POST JSON; package plus ecosystem and version, or commit). For example, `{"package":{"name":"serde","ecosystem":"crates.io"},"version":"1.0.0"}`. Responses contain `vulns` vulnerability objects. Large query responses paginate with `next_page_token`; API docs describe a 32 MiB response cap over HTTP/1.1 and no size cap over HTTP/2. The separate OSV schema defines records as UTF-8 JSON, with identifiers, modified/published timestamps, affected packages and ranges, references, and other fields. [3] [4] [8]
 
 For offline ingestion, OSV documents the full archive at `https://storage.googleapis.com/osv-vulnerabilities/all.zip`, per-ecosystem ZIPs at `https://storage.googleapis.com/osv-vulnerabilities/<ECOSYSTEM>/all.zip`, individual JSON objects at `https://storage.googleapis.com/osv-vulnerabilities/<ECOSYSTEM>/<ID>.json`, and `modified_id.csv` manifests at the bucket root and per-ecosystem. The all-record export includes withdrawn records. The root manifest is reverse-chronologically sorted and contains `<ISO modified date>,<ecosystem_dir>/<id>`. [1] [2]
@@ -36,6 +34,14 @@ OSV’s contribution guidance requires data contributors to document a data lice
 
 **Recommendation: do not integrate pending validation** for a product that redistributes an offline aggregate. The technical feed is unusually suitable, but the lack of a documented bundle-wide license, mixed source terms, and acknowledged incomplete license inventory create unresolved redistribution risk. Reconsider after source-by-source legal review and a design that can exclude restricted feeds or otherwise honor their terms. A private, non-redistributed local cache may have a different risk profile, but still needs terms review.
 
+### Targeted package/version query semantics (verified 2026-11-28)
+
+The official `POST /v1/query` documentation supports a single package identity plus a top-level version. When identifying a package by `name`, include its case-sensitive `ecosystem` and omit `purl`; for PURL input, omit `name` and `ecosystem`. Do not send a version both in the top-level field and in a versioned PURL. Ecosystem labels and request field names are case-sensitive. Package names are generally exact, with documented registry-specific normalization for PyPI, NuGet, and crates.io. The API describes a fuzzy match against upstream versions, so a returned advisory is evidence that OSV matched that submitted ecosystem/package/version query, not proof that a host has the package installed or that an issue is exploitable on that host. [9]
+
+Responses contain vulnerability records and can contain `next_page_token` when the query is paginated. A bounded interactive client should either follow pagination under a strict page/time/byte cap or clearly report that returned results are incomplete when a token remains; it must not silently present a partial result set as exhaustive. The OSV schema defines fields for IDs, aliases, publication/modification timestamps, severity, affected packages, versions or ranges, and references. Preserve those as source-attributed evidence and do not infer host exposure from the advisory alone. [8] [9]
+
+A targeted request needs the package ecosystem, package name, and version. It does not need the local asset address, label, operator, authorization reference, or evidence. A privacy-preserving client should send only the package/version query, make the provider and outbound fields visible to the operator, and keep inventory and returned records in the local workspace. OSV's mixed source-license situation described above remains relevant; this milestone must not bulk ingest or redistribute OSV/GHSA records, and any later sharing/export needs a separate terms/provenance review. [1] [8] [9]
+
 ## References
 
 [1]: https://google.github.io/osv.dev/data/ "OSV data sources and downloads"
@@ -46,3 +52,4 @@ OSV’s contribution guidance requires data contributors to document a data lice
 [6]: https://google.github.io/osv.dev/data/new/rest-api "OSV guidance for contributing data via REST API"
 [7]: https://github.com/google/osv.dev/issues/6218 "OSV issue discussing licenses of aggregated data"
 [8]: https://ossf.github.io/osv-schema/ "OSV vulnerability interchange schema"
+[9]: https://google.github.io/osv.dev/post-v1-query/ "OSV POST query API documentation"
